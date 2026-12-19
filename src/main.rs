@@ -1,6 +1,7 @@
 mod actions;
 mod config;
 mod health_api;
+mod internal_https;
 mod monitor;
 mod operations;
 mod rcon;
@@ -48,26 +49,26 @@ async fn run() -> io::Result<()> {
     let settings = config::Settings::load()?;
     let mut term = signal(SignalKind::terminate())?;
     let (tx, rx) = watch::channel(monitor::Snapshot::starting(settings.server_id.clone()));
-    let health = match health_api::Config::load()? {
-        Some(config) => Some(health_api::Server::bind(config, rx.clone()).await?),
-        None => None,
-    };
+    let health = health_api::bind(rx.clone()).await?;
     let (listener, _socket_guard) = bind(&settings.socket).await?;
     let owner_uid = fs::metadata(&settings.socket)?.uid();
     let (store, _operations_lock) =
         operations::Store::open(&settings.state_dir, &settings.server_id)?;
+    let management =
+        if let Some(address) = internal_https::Config::address("CHECKER_MANAGEMENT_LISTEN")? {
+            let config = internal_https::Config::load(address, "management", "CHECKER_MANAGEMENT")?;
+            let routes = web::management_router(rx.clone(), store.clone());
+            Some(internal_https::Server::bind(config, routes).await?)
+        } else {
+            None
+        };
     let router = web::router(rx, store.clone(), owner_uid)
         .into_make_service_with_connect_info::<web::Peer>();
     let mut worker = tokio::spawn(monitor::run(settings, tx, store));
-    let health = async move {
-        match health {
-            Some(server) => server.serve().await,
-            None => std::future::pending().await,
-        }
-    };
     let result = tokio::select! {
         result = serve(listener, router) => result,
-        result = health => result,
+        result = serve_https(health) => result,
+        result = serve_https(management) => result,
         _ = &mut worker => return Err(io::Error::other("server monitor exited unexpectedly")),
         _ = term.recv() => Ok(()),
         result = tokio::signal::ctrl_c() => result,
@@ -75,6 +76,13 @@ async fn run() -> io::Result<()> {
     worker.abort();
     let _ = worker.await;
     result
+}
+
+async fn serve_https(server: Option<internal_https::Server>) -> io::Result<()> {
+    match server {
+        Some(server) => server.serve().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn health() -> io::Result<()> {

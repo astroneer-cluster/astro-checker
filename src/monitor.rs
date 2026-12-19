@@ -172,8 +172,11 @@ async fn run_actions(settings: &Settings, tx: &watch::Sender<Snapshot>, store: &
         store.notified().await;
         match store.claim(settings.server_id.clone()).await {
             Ok(Some(mut job)) => {
+                let local = job.local;
                 let publish = |operation| {
-                    tx.send_modify(|snapshot| snapshot.operation = Some(operation));
+                    if local {
+                        tx.send_modify(|snapshot| snapshot.operation = Some(operation));
+                    }
                 };
                 publish(job.operation.clone());
                 if !job.expired {
@@ -410,7 +413,7 @@ mod tests {
         store
             .submit(
                 "sample-test".into(),
-                1000,
+                crate::operations::Actor::Remote("fixture-operator".into()),
                 "first".into(),
                 Action::LoadWorld {
                     name: "next".into(),

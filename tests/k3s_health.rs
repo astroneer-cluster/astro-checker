@@ -3,7 +3,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -18,8 +21,9 @@ use rustls::{
 };
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixStream},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UdpSocket, UnixStream},
+    task::JoinSet,
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsConnector;
@@ -86,6 +90,7 @@ struct Certificates {
     router_ca: Certificate,
     router: Certificate,
     router_key: KeyPair,
+    management_ca: Certificate,
     other_client: Certificate,
     other_client_key: KeyPair,
 }
@@ -94,10 +99,11 @@ impl Certificates {
     fn new() -> Self {
         let (server_ca, server_issuer) = certificate_authority();
         let (router_ca, router_issuer) = certificate_authority();
+        let (management_ca, management_issuer) = certificate_authority();
         let (server, server_key) = certificate(&server_issuer, ExtendedKeyUsagePurpose::ServerAuth);
         let (router, router_key) = certificate(&router_issuer, ExtendedKeyUsagePurpose::ClientAuth);
         let (other_client, other_client_key) =
-            certificate(&server_issuer, ExtendedKeyUsagePurpose::ClientAuth);
+            certificate(&management_issuer, ExtendedKeyUsagePurpose::ClientAuth);
         Self {
             server_ca,
             server,
@@ -105,6 +111,7 @@ impl Certificates {
             router_ca,
             router,
             router_key,
+            management_ca,
             other_client,
             other_client_key,
         }
@@ -114,6 +121,7 @@ impl Certificates {
         fs::write(dir.join("server.pem"), self.server.pem()).unwrap();
         fs::write(dir.join("server-key.pem"), server_key.serialize_pem()).unwrap();
         fs::write(dir.join("router-ca.pem"), self.router_ca.pem()).unwrap();
+        fs::write(dir.join("management-ca.pem"), self.management_ca.pem()).unwrap();
     }
 
     fn connector(&self, identity: Option<(&Certificate, &KeyPair)>) -> TlsConnector {
@@ -296,4 +304,271 @@ async fn https_serves_only_status_to_the_router_ca_and_preserves_unix_status() {
     assert!(unix.get("pod_uid").is_none());
     assert!(unix["local"].get("probe_started_at").is_none());
     assert!(unix["local"].get("sample_age_ms").is_none());
+}
+
+fn management_settings(address: &str) -> [(&str, &str); 4] {
+    [
+        ("CHECKER_MANAGEMENT_LISTEN", address),
+        ("CHECKER_MANAGEMENT_TLS_CERT_FILE", "server.pem"),
+        ("CHECKER_MANAGEMENT_TLS_KEY_FILE", "server-key.pem"),
+        ("CHECKER_MANAGEMENT_CLIENT_CA_FILE", "management-ca.pem"),
+    ]
+}
+
+#[test]
+fn enabled_management_listener_refuses_incomplete_configuration() {
+    Checker::spawn(&[("CHECKER_MANAGEMENT_LISTEN", "127.0.0.1:0")], |_| {})
+        .assert_startup_failed("CHECKER_MANAGEMENT_TLS_CERT_FILE");
+}
+
+async fn management_request(
+    connector: &TlsConnector,
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    delegation: &str,
+    body: &str,
+) -> io::Result<String> {
+    timeout(Duration::from_secs(3), async {
+        let socket = TcpStream::connect(address).await?;
+        let mut stream = connector
+            .connect(ServerName::try_from("localhost").unwrap(), socket)
+            .await?;
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{delegation}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        Ok(response)
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn management_checks_certificate_delegation_permissions_and_server_scope() {
+    let certs = Certificates::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let checker = Checker::spawn(&management_settings(&address.to_string()), |dir| {
+        certs.write(dir, &certs.server_key)
+    });
+    let api = certs.connector(Some((&certs.other_client, &certs.other_client_key)));
+    let view =
+        "X-Astro-Actor: user-1\r\nX-Astro-Permission: view\r\nX-Astro-Server-Id: test-server\r\n";
+    let ready = timeout(Duration::from_secs(3), async {
+        loop {
+            match management_request(&api, address, "GET", "/status", view, "").await {
+                Ok(response) => return response,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("management request failed ({error})"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status_body(&ready)["server_id"], "test-server");
+
+    for identity in [None, Some((&certs.router, &certs.router_key))] {
+        let client = certs.connector(identity);
+        assert!(
+            management_request(&client, address, "GET", "/status", view, "")
+                .await
+                .is_err()
+        );
+    }
+    let wrong_server = view.replace("test-server", "other-server");
+    let duplicate = format!("{view}X-Astro-Actor: user-2\r\n");
+    let operate = view.replace("view", "operate") + "Idempotency-Key: fixture-1\r\n";
+    for (method, path, delegation, body, code) in [
+        ("GET", "/players", view, "", "503"),
+        ("GET", "/saves", view, "", "503"),
+        ("GET", "/status", "", "", "403"),
+        ("GET", "/status", &duplicate, "", "403"),
+        ("GET", "/status", &wrong_server, "", "404"),
+        ("GET", "/rcon/statistics", view, "", "404"),
+        ("POST", "/actions", view, r#"{"type":"save_world"}"#, "403"),
+        (
+            "POST",
+            "/actions",
+            &operate,
+            r#"{"type":"save_world"}"#,
+            "503",
+        ),
+        ("GET", "/operations/missing", view, "", "404"),
+    ] {
+        let response = management_request(&api, address, method, path, delegation, body)
+            .await
+            .unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+    }
+
+    let mut socket = UnixStream::connect(checker.dir.join("checker.sock"))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_body(&request(&mut socket, "GET", "/status").await.unwrap())["server_id"],
+        "test-server"
+    );
+}
+
+#[tokio::test]
+async fn management_reads_and_executes_an_operation_only_for_its_issuing_actor() {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rcon = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let rcon_port = rcon.local_addr().unwrap().port().to_string();
+    let command_count = Arc::new(AtomicUsize::new(0));
+    let commands = command_count.clone();
+    let fixture = tokio::spawn(async move {
+        let mut clients = JoinSet::new();
+        let whitelist = Arc::new(AtomicBool::new(false));
+        loop {
+            tokio::select! {
+                result = rcon.accept() => {
+                    let (socket, _) = result.unwrap();
+                    let whitelist = whitelist.clone();
+                    let commands = commands.clone();
+                    clients.spawn(async move {
+                        let mut stream = BufReader::new(socket);
+                        let mut line = String::new();
+                        stream.read_line(&mut line).await.unwrap();
+                        assert_eq!(line, "fixture-password\n");
+                        loop {
+                            line.clear();
+                            if stream.read_line(&mut line).await.unwrap() == 0 {
+                                return;
+                            }
+                            let reply = match line.trim_end() {
+                                "DSServerStatistics" => serde_json::json!({
+                                    "build": "fixture",
+                                    "serverName": "fixture",
+                                    "saveGameName": "world",
+                                    "isEnforcingWhitelist": whitelist.load(Ordering::Relaxed),
+                                }),
+                                "DSListPlayers" => serde_json::json!({"playerInfo": []}),
+                                "DSListGames" => serde_json::json!({
+                                    "activeSaveName": "world",
+                                    "gameList": [{"name": "world", "date": "fixture"}],
+                                }),
+                                "DSSetDenyUnlisted true" => {
+                                    commands.fetch_add(1, Ordering::Relaxed);
+                                    whitelist.store(true, Ordering::Relaxed);
+                                    continue;
+                                }
+                                unexpected => panic!("unexpected RCON fixture command {unexpected}"),
+                            };
+                            stream.write_all(reply.to_string().as_bytes()).await.unwrap();
+                        }
+                    });
+                }
+                Some(result) = clients.join_next() => result.unwrap(),
+            }
+        }
+    });
+
+    let certs = Certificates::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let address_text = address.to_string();
+    let mut settings = management_settings(&address_text).to_vec();
+    settings.push(("CHECKER_RCON_PORT", &rcon_port));
+    let checker = Checker::spawn(&settings, |dir| {
+        certs.write(dir, &certs.server_key);
+        fs::write(dir.join("Engine.ini"), format!("[URL]\nPort={udp_port}\n")).unwrap();
+        fs::write(
+            dir.join("AstroServerSettings.ini"),
+            "[/Script/Astro.AstroServerSettings]\nConsolePassword=fixture-password\n",
+        )
+        .unwrap();
+    });
+    let api = certs.connector(Some((&certs.other_client, &certs.other_client_key)));
+    let view =
+        "X-Astro-Actor: user-1\r\nX-Astro-Permission: view\r\nX-Astro-Server-Id: test-server\r\n";
+    let operate = view.replace("view", "operate") + "Idempotency-Key: fixture-1\r\n";
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match management_request(&api, address, "GET", "/status", view, "").await {
+                Ok(response) if status_body(&response)["local"]["state"] == "ready" => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                Err(error) => panic!("management request failed ({error})"),
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let players = management_request(&api, address, "GET", "/players", view, "")
+        .await
+        .unwrap();
+    assert_eq!(status_body(&players), serde_json::json!([]));
+    let saves = management_request(&api, address, "GET", "/saves", view, "")
+        .await
+        .unwrap();
+    assert_eq!(status_body(&saves)["active_save_name"], "world");
+
+    let action = r#"{"type":"set_whitelist","enabled":true}"#;
+    let created = management_request(&api, address, "POST", "/actions", &operate, action)
+        .await
+        .unwrap();
+    let (headers, body) = created.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 202"), "{created}");
+    let operation: Value = serde_json::from_str(body).unwrap();
+    let id = operation["operation_id"].as_str().unwrap();
+    let path = format!("/operations/{id}");
+    let replay = management_request(&api, address, "POST", "/actions", &operate, action)
+        .await
+        .unwrap();
+    assert_eq!(status_body(&replay)["operation_id"], id);
+    let conflict = management_request(
+        &api,
+        address,
+        "POST",
+        "/actions",
+        &operate,
+        r#"{"type":"set_whitelist","enabled":false}"#,
+    )
+    .await
+    .unwrap();
+    assert!(conflict.starts_with("HTTP/1.1 409"), "{conflict}");
+    let foreign = view.replace("user-1", "user-2");
+    let foreign = management_request(&api, address, "GET", &path, &foreign, "")
+        .await
+        .unwrap();
+    assert!(foreign.starts_with("HTTP/1.1 404"), "{foreign}");
+    let mut socket = UnixStream::connect(checker.dir.join("checker.sock"))
+        .await
+        .unwrap();
+    let local = request(&mut socket, "GET", &path).await.unwrap();
+    assert!(local.starts_with("HTTP/1.1 404"), "{local}");
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let response = management_request(&api, address, "GET", &path, view, "")
+                .await
+                .unwrap();
+            if status_body(&response)["state"] == "succeeded" {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(command_count.load(Ordering::Relaxed), 1);
+    fixture.abort();
 }

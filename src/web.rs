@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
-        ConnectInfo, DefaultBodyLimit, Path, State, connect_info::Connected,
+        ConnectInfo, DefaultBodyLimit, Path, Request, State, connect_info::Connected,
         rejection::JsonRejection,
     },
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
@@ -22,7 +23,7 @@ use tokio_stream::{Stream, wrappers::WatchStream};
 use crate::{
     actions::Action,
     monitor::{LocalState, Snapshot, Status},
-    operations::{Operation, Store, StoreError},
+    operations::{Actor, Operation, Store, StoreError},
     rcon::{KnownPlayer, Player, Saves, Statistics},
 };
 
@@ -30,7 +31,15 @@ use crate::{
 struct App {
     rx: watch::Receiver<Snapshot>,
     store: Store,
-    owner_uid: u32,
+}
+
+#[derive(Clone)]
+struct SocketOwner(u32);
+
+#[derive(Clone)]
+struct DelegatedActor {
+    principal: String,
+    may_operate: bool,
 }
 
 #[derive(Clone)]
@@ -64,11 +73,68 @@ pub fn router(rx: watch::Receiver<Snapshot>, store: Store, owner_uid: u32) -> Ro
         .route("/operations/{id}", get(operation))
         .route("/events", get(events))
         .layer(DefaultBodyLimit::max(4096))
-        .with_state(App {
-            rx,
-            store,
-            owner_uid,
+        .layer(Extension(SocketOwner(owner_uid)))
+        .with_state(App { rx, store })
+}
+
+pub fn management_router(rx: watch::Receiver<Snapshot>, store: Store) -> Router {
+    let app = App { rx, store };
+    Router::new()
+        .route("/status", get(status))
+        .route("/players", get(players))
+        .route("/saves", get(saves))
+        .route("/actions", post(submit_remote))
+        .route("/operations/{id}", get(remote_operation))
+        .layer(DefaultBodyLimit::max(4096))
+        .route_layer(middleware::from_fn_with_state(
+            app.clone(),
+            authorize_management,
+        ))
+        .with_state(app)
+}
+
+async fn authorize_management(
+    State(app): State<App>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    // This router is reachable only after the workload mTLS handshake.
+    let headers = request.headers();
+    let deny = || api_error(StatusCode::FORBIDDEN, "invalid_delegation");
+    let principal = single_header(headers, "x-astro-actor")
+        .filter(|value| {
+            value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:@-".contains(&byte))
         })
+        .ok_or_else(deny)?;
+    let may_operate = match single_header(headers, "x-astro-permission") {
+        Some("view") => false,
+        Some("operate") => true,
+        _ => return Err(deny()),
+    };
+    let server = single_header(headers, "x-astro-server-id").ok_or_else(deny)?;
+    if server != app.rx.borrow().status.server_id {
+        return Err(api_error(StatusCode::NOT_FOUND, "server_not_found"));
+    }
+    let actor = DelegatedActor {
+        principal: principal.to_owned(),
+        may_operate,
+    };
+    request.extensions_mut().insert(actor);
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(key).iter();
+    let value = values.next()?.to_str().ok()?;
+    (values.next().is_none() && !value.is_empty()).then_some(value)
 }
 
 async fn ready(State(app): State<App>) -> StatusCode {
@@ -141,16 +207,40 @@ async fn commands() -> Json<Value> {
 async fn submit(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<Peer>,
+    Extension(owner): Extension<SocketOwner>,
     headers: HeaderMap,
     body: Result<Json<Action>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let uid = peer
         .0
-        .filter(|&uid| uid == app.owner_uid || uid == 0)
+        .filter(|&uid| uid == owner.0 || uid == 0)
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "operator_required"))?;
     let key = headers
         .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.to_str().ok());
+    submit_action(app, Actor::Unix(uid), key, body).await
+}
+
+async fn submit_remote(
+    State(app): State<App>,
+    Extension(actor): Extension<DelegatedActor>,
+    headers: HeaderMap,
+    body: Result<Json<Action>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    if !actor.may_operate {
+        return Err(api_error(StatusCode::FORBIDDEN, "operator_required"));
+    }
+    let key = single_header(&headers, "idempotency-key");
+    submit_action(app, Actor::Remote(actor.principal), key, body).await
+}
+
+async fn submit_action(
+    app: App,
+    actor: Actor,
+    key: Option<&str>,
+    body: Result<Json<Action>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let key = key
         .filter(|key| {
             !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_graphic())
         })
@@ -179,7 +269,7 @@ async fn submit(
     };
     let result = app
         .store
-        .submit(server, uid, key.to_owned(), action, ready)
+        .submit(server, actor, key.to_owned(), action, ready)
         .await
         .map_err(store_error)?;
     let code = if result.created {
@@ -207,6 +297,20 @@ async fn operation(
     let server = app.rx.borrow().status.server_id.clone();
     app.store
         .get(server, id)
+        .await
+        .map_err(store_error)?
+        .map(Json)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "operation_not_found"))
+}
+
+async fn remote_operation(
+    State(app): State<App>,
+    Extension(actor): Extension<DelegatedActor>,
+    Path(id): Path<String>,
+) -> Result<Json<Operation>, ApiError> {
+    let server = app.rx.borrow().status.server_id.clone();
+    app.store
+        .get_remote(server, id, actor.principal)
         .await
         .map_err(store_error)?
         .map(Json)
