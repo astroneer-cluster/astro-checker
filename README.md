@@ -18,20 +18,21 @@ curl --unix-socket run/checker.sock http://localhost/readyz
 
 `astro-checker serve` starts the checker process, and `astro-checker health` checks `/readyz` on the same socket. Compose runs `health` as the container health check. The [SPEC](docs/SPEC.md) covers status queries, player and save lists, and supported RCON operations.
 
-For K3s, enable the mutually authenticated HTTPS status listener for `astro-router` with `CHECKER_HEALTH_LISTEN`. Configure the Pod UID, server certificate chain and key, and dedicated router client CA before starting the checker. See the [K3s health API contract](docs/SPEC.md#k3s-health-api).
+For K3s, enable the mutually authenticated HTTPS status listener for `astro-router` with `CHECKER_HEALTH_LISTEN`. Configure the Pod UID, server certificate chain and key, and dedicated router client CA before starting the checker. See the [K3s health API contract](docs/SPEC.md#k3s-health-api). For authenticated `astro-api` calls, enable the separate [K3s management listener](docs/SPEC.md#k3s-management-api).
 
 ## Swagger API reference
 
 - [Unix socket API](docs/openapi.yaml) covers readiness, RCON queries and actions, operation results, and SSE.
 - [K3s HTTPS health API](docs/openapi-k3s-health.yaml) covers the router's status endpoint and mutual TLS.
+- [K3s HTTPS management API](docs/openapi-k3s-management.yaml) covers HTTPS access for the API workload, delegated permissions, and persistent game actions.
 
-Run [Swagger Editor](https://swagger.io/docs/open-source-tools/swagger-editor/#docker) locally to browse either OpenAPI 3.1 document.
+Run [Swagger Editor](https://swagger.io/docs/open-source-tools/swagger-editor/#docker) locally to browse an OpenAPI 3.1 document.
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:80 docker.swagger.io/swaggerapi/swagger-editor:next-v5
 ```
 
-Open `http://localhost:8080` and choose **File → Import File** for either YAML file. Swagger Editor renders the Unix socket contract. To send requests over the socket, run these commands from the server directory.
+Open `http://localhost:8080` and choose **File → Import File** for the standalone Unix socket and HTTPS health documents. To resolve the management reference from the editor, use **File → Import URL** with the management YAML served alongside the Unix socket YAML. Swagger Editor renders the Unix socket contract. To send requests over the socket, run these commands from the server directory.
 
 ```sh
 curl --unix-socket run/checker.sock http://localhost/rcon/commands

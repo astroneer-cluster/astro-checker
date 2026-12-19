@@ -1,0 +1,180 @@
+openapi: 3.1.0
+info:
+  title: Astro Checker K3s Management API
+  version: 0.1.0
+  description: |
+    Internal HTTPS API for the authenticated astro-api workload. Missing or
+    untrusted workload client certificates fail during the TLS handshake.
+    The workload derives delegated actor, permission, and server ID headers
+    from verified identity and the registry.
+servers:
+  - url: https://{server}-checker.astro-servers.svc:8444
+    variables:
+      server:
+        default: factory
+        description: Registered game server ID.
+security:
+  - ApiManagementCertificate: []
+paths:
+  /status:
+    parameters: &delegated
+      - $ref: '#/components/parameters/Actor'
+      - $ref: '#/components/parameters/Permission'
+      - $ref: '#/components/parameters/ServerId'
+    get:
+      operationId: getManagementStatus
+      summary: View the current server status
+      responses:
+        '200':
+          description: Current status, including during startup.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Status'
+        '403': &forbidden
+          $ref: '#/components/responses/Forbidden'
+        '404': &notFound
+          $ref: '#/components/responses/NotFound'
+  /players:
+    parameters: *delegated
+    get:
+      operationId: getManagementPlayers
+      summary: View current players
+      responses:
+        '200':
+          description: Connected players.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: './openapi.yaml#/components/schemas/OnlinePlayer'
+        '403': *forbidden
+        '404': *notFound
+        '503':
+          $ref: './openapi.yaml#/components/responses/PlayersUnavailable'
+  /saves:
+    parameters: *delegated
+    get:
+      operationId: getManagementSaves
+      summary: View world saves
+      responses:
+        '200':
+          $ref: './openapi.yaml#/components/responses/Saves'
+        '403': *forbidden
+        '404': *notFound
+        '503':
+          $ref: './openapi.yaml#/components/responses/SavesUnavailable'
+  /actions:
+    parameters: *delegated
+    post:
+      operationId: submitManagementAction
+      summary: Submit a game action with operate permission
+      description: |
+        The key is scoped to the server and the delegated actor. An identical
+        replay reuses the existing operation, even if the game is unready.
+        The UTF-8 JSON body is limited to 4096 bytes.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[!-~]+$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './openapi.yaml#/components/schemas/Action'
+      responses:
+        '200':
+          description: Existing action operation.
+          headers: &location
+            Location:
+              $ref: './openapi.yaml#/components/headers/OperationLocation'
+          content: &submission
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ActionSubmission'
+        '202':
+          description: New action operation accepted.
+          headers: *location
+          content: *submission
+        '400':
+          description: Invalid key, action JSON, content type, or action arguments.
+          content: &error
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Error'
+        '403': *forbidden
+        '404': *notFound
+        '409':
+          description: Same request key with different action content.
+          content: *error
+        '413':
+          description: The action body exceeds 4096 bytes.
+          content: *error
+        '500':
+          description: Operation store unavailable.
+          content: *error
+        '503':
+          description: The server is unready or its action queue is full.
+          content: *error
+  /operations/{id}:
+    parameters: *delegated
+    get:
+      operationId: getManagementOperation
+      summary: View an operation submitted by the delegated actor for this server
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Operation state and result.
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/Operation'
+        '403': *forbidden
+        '404': *notFound
+        '500':
+          description: Operation store unavailable.
+          content: *error
+components:
+  securitySchemes:
+    ApiManagementCertificate:
+      type: mutualTLS
+      description: Client certificate trusted by the dedicated astro-api management CA.
+  parameters:
+    Actor:
+      name: X-Astro-Actor
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: '^[A-Za-z0-9._:@-]+$'
+    Permission:
+      name: X-Astro-Permission
+      in: header
+      required: true
+      description: Operate includes view.
+      schema: {type: string, enum: [view, operate]}
+    ServerId:
+      name: X-Astro-Server-Id
+      in: header
+      required: true
+      schema: {type: string}
+  responses:
+    Forbidden:
+      description: Missing, malformed, or repeated delegation header, or insufficient permission.
+      content: *error
+    NotFound:
+      description: The delegated server differs or the requested operation is unavailable to this actor.
+      content: *error
