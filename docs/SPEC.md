@@ -13,9 +13,15 @@
 | `GET /rcon/statistics` · `GET /rcon/players` · `GET /rcon/commands` | Return full statistics, player history, and the list of supported commands. |
 | `POST /actions` · `GET /operations/{id}` · `GET /events` | Record operator requests as SQLite operations and provide operation results and SSE events. `Idempotency-Key` is required. |
 
-Before marking a newly started server ready, the router verifies that `/status` belongs to the expected server and reflects a check after the current game instance started. It also requires `local.state=ready`, `udp_bound=true`, `rcon_responded=true`, and a nonempty `world.name`.
+## K3s health API
 
-The current operations API uses the Unix socket peer UID. When adding an internal HTTPS or authenticated HTTP interface for K3s, grant management permissions to `astro-api` and read-only health permissions to `astro-router`. Preserve the existing Unix socket contract.
+Set `CHECKER_HEALTH_LISTEN` to a TCP socket address to enable the separate HTTPS listener. The K3s Service uses TCP `8443`. When enabled, require `CHECKER_POD_UID` from the Downward API field `metadata.uid`, plus PEM files at `CHECKER_HEALTH_TLS_CERT_FILE`, `CHECKER_HEALTH_TLS_KEY_FILE`, and `CHECKER_HEALTH_CLIENT_CA_FILE`. The client CA issues certificates dedicated to router control health access. Require a valid client certificate during the TLS handshake. Reject startup if the enabled listener has incomplete configuration, invalid TLS material, or a bind failure.
+
+The listener serves only `GET /status`, with `Cache-Control: no-store`. The initial response is available during game startup. It contains `server_id`, `pod_uid`, `world.name` when available, and `local.state`, `local.udp_bound`, `local.rcon_responded`, `local.reason`, `local.checked_at`, `local.probe_started_at`, and `local.sample_age_ms`. Timestamps use UTC RFC 3339. The probe start is captured before reading the game settings. Sample age measures monotonic milliseconds since that start, at response time. The timestamps and age are null before the first sample. The checker serves the latest observation with its age, and the router decides whether it qualifies for startup.
+
+Run periodic health sampling independently of the serialized RCON action worker. A slow action must not prevent new samples from being published. The router requires a matching server ID and Pod UID, a probe started strictly after the current game container started, a sample age at most 30 seconds, `local.state=ready`, positive UDP and RCON results, and a nonblank world name.
+
+Compose continues to use the Unix socket. The socket retains its response shapes and peer UID for administrative operations. Remote management access for `astro-api` is a subsequent increment.
 
 ## Source boundaries and verification
 

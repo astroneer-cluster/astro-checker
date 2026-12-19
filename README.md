@@ -18,6 +18,8 @@ curl --unix-socket run/checker.sock http://localhost/readyz
 
 `astro-checker serve` starts the checker process, and `astro-checker health` checks `/readyz` on the same socket. Compose runs `health` as the container health check. The [SPEC](docs/SPEC.md) covers status queries, player and save lists, and supported RCON operations.
 
+For K3s, enable the mutually authenticated HTTPS status listener for `astro-router` with `CHECKER_HEALTH_LISTEN`. Configure the Pod UID, server certificate chain and key, and dedicated router client CA before starting the checker. See the [K3s health API contract](docs/SPEC.md#k3s-health-api).
+
 ## Development checks
 
 Run these commands from this repository.
