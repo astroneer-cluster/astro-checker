@@ -9,7 +9,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 futures-util = { version = "0.3", default-features = false }
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
 rustls = "0.23"
 serde = { version = "1", features = ["derive"] }

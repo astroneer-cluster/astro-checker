@@ -1,6 +1,7 @@
 mod actions;
 mod config;
 mod health_api;
+mod internal_https;
 mod monitor;
 mod operations;
 mod rcon;
@@ -48,10 +49,7 @@ async fn run() -> io::Result<()> {
     let settings = config::Settings::load()?;
     let mut term = signal(SignalKind::terminate())?;
     let (tx, rx) = watch::channel(monitor::Snapshot::starting(settings.server_id.clone()));
-    let health = match health_api::Config::load()? {
-        Some(config) => Some(health_api::Server::bind(config, rx.clone()).await?),
-        None => None,
-    };
+    let health = health_api::bind(rx.clone()).await?;
     let (listener, _socket_guard) = bind(&settings.socket).await?;
     let owner_uid = fs::metadata(&settings.socket)?.uid();
     let (store, _operations_lock) =
