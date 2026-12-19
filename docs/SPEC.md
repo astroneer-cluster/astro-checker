@@ -10,8 +10,10 @@
 | --- | --- |
 | `GET /status` · `GET /readyz` | `/status` reports the check timestamp, UDP binding, RCON response, world, and readiness. `/readyz` returns `200` when local state is `ready` and may temporarily continue to do so while consecutive failures are counted. |
 | `GET /players` · `GET /saves` | Return the players in the current session and the list of saves. Return `503` when a verified response is unavailable. |
-| `GET /rcon/statistics` · `GET /rcon/players` · `GET /rcon/commands` | Return full statistics, player history, and the list of supported commands. |
-| `POST /actions` · `GET /operations/{id}` · `GET /events` | Record operator requests as SQLite operations and provide operation results and SSE events. `Idempotency-Key` is required. |
+| `GET /rcon/statistics` · `GET /rcon/players` · `GET /rcon/saves` · `GET /rcon/commands` | Return full statistics, player history, saves, and the list of supported commands. |
+| `POST /actions` · `GET /operations/{id}` · `GET /events` | Record operator requests as SQLite operations and provide operation results and SSE events. Action submissions require `Idempotency-Key`. |
+
+See the [Unix socket OpenAPI reference](openapi.yaml) for request and response schemas.
 
 ## K3s health API
 
@@ -22,6 +24,8 @@ The listener serves only `GET /status`, with `Cache-Control: no-store`. The init
 Run periodic health sampling independently of the serialized RCON action worker. A slow action must not prevent new samples from being published. The router requires a matching server ID and Pod UID, a probe started strictly after the current game container started, a sample age at most 30 seconds, `local.state=ready`, positive UDP and RCON results, and a nonblank world name.
 
 Compose continues to use the Unix socket. The socket retains its response shapes and peer UID for administrative operations. Remote management access for `astro-api` is a subsequent increment.
+
+See the [K3s health OpenAPI reference](openapi-k3s-health.yaml) for the HTTPS response schema.
 
 ## Source boundaries and verification
 
