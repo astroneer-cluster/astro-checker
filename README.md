@@ -1,12 +1,12 @@
 # astro-checker
 
-아스트로니어 전용 서버의 상태를 확인하고 관리 작업을 실행하는 Rust 서비스입니다. 게임 서버와 네트워크 네임스페이스를 공유하며, 게임 UDP 포트의 바인딩과 루프백 RCON 응답으로 로컬 준비 상태를 판정합니다. 외부 게임 접속은 별도로 확인합니다.
+A Rust service that checks Astroneer dedicated server health and runs administrative operations. It shares the game server's network namespace and determines local readiness by checking the game UDP port binding and loopback RCON response. Verify external game connectivity separately.
 
-체커 API는 Unix 소켓에서 동작합니다. 관리 작업의 접수와 결과는 SQLite에 저장하며, 상태 및 작업 변경은 SSE로 확인할 수 있습니다.
+The checker serves its API over a Unix socket. It records administrative requests and results in SQLite and streams status and operation updates over SSE.
 
-## 실행 및 확인
+## Running and verifying the checker
 
-워크스페이스의 `servers/<서버이름>/`에서 `compose.yml`과 `compose.checker.yml`을 함께 사용합니다. 체커는 게임의 `Engine.ini`와 `AstroServerSettings.ini`를 `/config`에서 읽습니다. 운영 준비와 INI 설정은 [Compose 헬스체크 실행 가이드](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/server-healthcheck.md#rust-체커-실행)를 참고합니다.
+In the workspace's `servers/<server-name>/` directory, use `compose.yml` and `compose.checker.yml` together. The checker reads the game's `Engine.ini` and `AstroServerSettings.ini` from `/config`. See the [Compose health check guide](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/server-healthcheck.md#run-the-rust-checker) for setup and INI configuration.
 
 ```sh
 mkdir -p -m 0700 run checker-data
@@ -16,11 +16,11 @@ curl --unix-socket run/checker.sock http://localhost/status
 curl --unix-socket run/checker.sock http://localhost/readyz
 ```
 
-`astro-checker serve`는 체커 프로세스를 시작하고, `astro-checker health`는 같은 소켓의 `/readyz`를 확인합니다. Compose는 `health`를 컨테이너 헬스체크로 실행합니다. 상태 조회, 플레이어와 저장 목록, 지원하는 RCON 관리 작업은 [SPEC](docs/SPEC.md)에 정리되어 있습니다.
+`astro-checker serve` starts the checker process, and `astro-checker health` checks `/readyz` on the same socket. Compose runs `health` as the container health check. The [SPEC](docs/SPEC.md) covers status queries, player and save lists, and supported RCON operations.
 
-## 개발 검증
+## Development checks
 
-이 레포 디렉터리에서 실행합니다.
+Run these commands from this repository.
 
 ```sh
 cargo fmt --check
@@ -29,5 +29,5 @@ cargo clippy --all-targets --locked -- -D warnings
 docker build -t astro-checker:local .
 ```
 
-- [PRD](docs/PRD.md)에서 기능 요구사항과 수용 기준을 확인합니다.
-- [AGENTS.md](AGENTS.md)에서 개발 원칙과 검증 범위를 확인합니다.
+- See the [PRD](docs/PRD.md) for requirements and acceptance criteria.
+- See [AGENTS.md](AGENTS.md) for development practices and verification scope.

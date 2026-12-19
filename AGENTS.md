@@ -1,15 +1,40 @@
-# astro-checker 개발 지침
+# astro-checker Development Guidelines
 
-Git 원격은 `git@github.com:astroneer-cluster/astro-checker.git`입니다. 이 크레이트의 이슈, 커밋, 푸시는 이 레포에서 관리합니다.
+The Git remote is `git@github.com:astroneer-cluster/astro-checker.git`. Manage issues, commits, and pushes for this crate in this repository.
 
-서비스 요구사항은 `docs/PRD.md`, 계약은 `docs/SPEC.md`에 있습니다. 상위 워크스페이스가 있으면 상위 `AGENTS.md`와 `../astroneeer-cluster/docs/SPEC.md`도 참고합니다.
+## Trunk-Based Development
 
-루트로부터 게임 상태 판정, RCON 또는 체커 API 작업을 배정받으면 이 폴더의 소스, 테스트, 문서를 수정합니다. 체커 응답이나 상태 의미가 바뀌면 `astro-api`와 `astro-router`에 필요한 연동 변경을 루트에 전달합니다. 회신에는 변경 파일, 계약 변화, 테스트 결과와 미검증 구간을 포함합니다.
+Trunk-Based Development is the default workflow for this repository.
 
-- TDD는 상태 판정, RCON 경계, 명령 상태 전이를 재현하는 테스트부터 시작합니다. 클러스터 외부 의존성은 루프백 모의 응답으로 제어합니다.
-- Tidy First로 파일 이동이나 중복 정리를 동작 변경과 분리합니다. 기존 `src/` 모듈과 정상 진입점의 계약은 작은 단계로 보존합니다.
-- DDD에서는 준비 상태, 월드, 플레이어, 명령 작업을 체커의 용어로 모델링합니다. Clean Architecture에서는 상태 전이와 유스케이스를 RCON, SQLite, Axum 어댑터에서 분리하는 방향으로 발전시킵니다.
-- 코드를 작성할 때 변경 가능성이나 테스트 경계를 표현하는 데 도움이 되는 디자인 패턴을 활용합니다. 예를 들어 RCON이나 저장소에는 Adapter 패턴을 적용해 유스케이스가 외부 인터페이스에 직접 의존하는 범위를 줄입니다. 실제 문제에 필요한 수준의 추상화를 선택합니다.
-- Clean Code를 적용해 타임아웃, 전송 여부, 실행 결과가 불명확한 경우를 명시합니다. 비밀번호, 원본 인증 데이터와 임의 콘솔 입력은 API나 로그에 노출하지 않습니다.
-- Unix 소켓 사용성을 유지합니다. 클러스터용 API를 추가할 때는 관리와 읽기 전용 헬스 경로의 권한 경계를 검증합니다.
-- 포맷, 잠금 파일 기준 테스트, Clippy와 Docker 이미지 빌드를 확인합니다.
+- Use `main` as the trunk. Integrate small, independently verifiable changes frequently and aim to integrate at least daily during active work.
+- Base each short-lived branch on the current `main` and target `main` in its pull request. Aim to merge within two days, including review, and retire the branch after integration.
+- Run the applicable repository checks before integrating and follow the repository's branch protection and CI requirements.
+- For cross-repository changes, coordinate the integration order with the orchestrator and keep each intermediate state compatible.
+
+[Trunk-Based Development guide](https://trunkbaseddevelopment.com/)
+
+## Delivery Workflow
+
+Use these steps for every repository change.
+
+1. **Brainstorm.** Agree on the goal, scope, approach, and acceptance criteria.
+2. **Record the SPEC.** Document expected behavior, deliverables, acceptance criteria, and dependencies before implementation.
+3. **Track the work in GitHub.** Open or update an issue in the owning repository. Link the SPEC and, when applicable, the parent orchestrator issue. Record the GitHub issue number before starting implementation.
+4. **Implement and verify.** Work on a short-lived branch based on the current `main`. Follow the repository's TDD and Tidy First practices and run the applicable checks.
+5. **Open a pull request.** Target `main`, link the tracking issue, and include verification steps and results.
+6. **Obtain code review.** Have someone other than the author review the pull request. Address blocking findings and rerun the applicable checks.
+7. **Merge.** Merge into `main` once the required review, CI checks, and branch protection conditions are satisfied.
+
+## Repository Work and Verification
+
+See `docs/PRD.md` for service requirements and `docs/SPEC.md` for contracts. When working in the parent workspace, also consult its `AGENTS.md` and `../astroneeer-cluster/docs/SPEC.md`.
+
+For assignments from the orchestrator involving game health, RCON, or the checker API, update this directory's source, tests, and documentation. If checker responses or state semantics change, tell the orchestrator what `astro-api` and `astro-router` need to update. Report changed files, contract changes, test results, and anything left unverified.
+
+- Use TDD. Start with tests that reproduce health decisions, RCON boundary behavior, or command state transitions. Control dependencies outside the cluster with mock loopback responses.
+- Apply Tidy First to separate file moves and deduplication from behavior changes. Work in small steps to preserve the existing `src/` modules and the contracts of standard entry points.
+- Use DDD to model readiness, worlds, players, and command operations in the checker's own terms. Use Clean Architecture to separate state transitions and use cases from RCON, SQLite, and Axum adapters.
+- Use design patterns where they clarify what may change or what to test. For example, use the Adapter pattern for RCON or persistence to limit how much use cases depend directly on external interfaces. Choose the level of abstraction the problem requires.
+- Apply Clean Code to make timeouts and uncertainty about command delivery or execution outcomes explicit. Keep passwords, raw authentication data, and arbitrary console input out of APIs and logs.
+- Keep the Unix socket usable. When adding the cluster API, verify the permission boundary between management and read-only health endpoints.
+- Check formatting, tests with the lockfile, Clippy, and the Docker image build.

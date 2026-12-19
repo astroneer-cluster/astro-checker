@@ -1,16 +1,16 @@
 # astro-checker PRD
 
-## 목표
+## Goal
 
-게임 서버별로 운영자가 로컬 준비 상태, 활성 월드, 플레이어, 저장 목록을 확인하고 RCON 관리 명령의 결과를 조회할 수 있게 합니다. 체커는 게임과 같은 Pod 또는 Docker 네트워크 네임스페이스에서 실행합니다.
+Let operators check each game server's local readiness, active world, players, and saves, and retrieve the results of RCON administrative commands. The checker runs in the same Pod or Docker network namespace as the game.
 
-## 요구사항
+## Requirements
 
-| ID | 요구사항 | 수용 기준 |
+| ID | Requirement | Acceptance criteria |
 | --- | --- | --- |
-| C-1 | UDP 바인딩과 인증된 RCON 응답으로 로컬 상태를 판정합니다. | 기동 중과 연속 실패를 구분합니다. 검사 시각, UDP와 RCON의 개별 결과를 조회할 수 있습니다. |
-| C-2 | 게임 상태와 플레이어·저장 목록을 제공합니다. | 현재 접속자와 접속 이력을 구분하고, 활성 월드와 저장 목록을 반환합니다. |
-| C-3 | 정의된 관리 명령을 작업으로 접수하고 결과를 기록합니다. | 같은 요청 키를 재사용하면 기존 작업을 반환합니다. 실행 결과를 확인할 수 없으면 `unknown`을 기록합니다. |
-| C-4 | K3s에서 `astro-api`와 `astro-router`가 내부망으로 체커를 사용할 수 있습니다. | `astro-api`는 인가된 관리 API를, `astro-router`는 읽기 전용 헬스를 사용합니다. 클러스터 외부에서 체커에 직접 연결할 수 없습니다. |
+| C-1 | Determine local health from the UDP port binding and an authenticated RCON response. | Distinguish startup from consecutive failures. Report the check timestamp and the individual UDP and RCON results. |
+| C-2 | Report game status, players, and saves. | Show currently connected players and connection history separately. Return the active world and the list of saves. |
+| C-3 | Accept defined administrative commands as operations and record their results. | Return the existing operation when a request key is reused. Record `unknown` when the execution outcome cannot be verified. |
+| C-4 | Let `astro-api` and `astro-router` access the checker over the internal K3s network. | `astro-api` uses the authorized management API, and `astro-router` uses read-only health endpoints. Direct connections from outside the cluster are blocked. |
 
-C-1부터 C-3까지는 현재 Unix 소켓 방식에 구현되어 있습니다. C-4는 구현 예정입니다. 외부 클라이언트의 접속 가능 여부는 PlayFab 등록과 실제 게임 접속으로 검증합니다.
+C-1 through C-3 are implemented over the Unix socket. C-4 is planned. Verify external client connectivity through PlayFab registration and an actual game connection.
