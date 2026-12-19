@@ -40,7 +40,7 @@ pub struct External {
 
 #[derive(Clone, Serialize)]
 pub struct World {
-    name: Option<String>,
+    pub name: Option<String>,
     online_players: Option<usize>,
     max_players: Option<u32>,
     creative_mode: Option<bool>,
@@ -67,11 +67,18 @@ pub struct Status {
 #[derive(Clone)]
 pub struct Snapshot {
     pub status: Status,
+    pub probe_start: Option<ProbeStart>,
     pub statistics: Option<Statistics>,
     pub known_players: Option<Vec<KnownPlayer>>,
     pub players: Option<Vec<Player>>,
     pub saves: Option<Saves>,
     pub operation: Option<Operation>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ProbeStart {
+    pub utc: DateTime<Utc>,
+    pub monotonic: Instant,
 }
 
 impl Snapshot {
@@ -96,6 +103,7 @@ impl Snapshot {
                 access: None,
                 world: None,
             },
+            probe_start: None,
             statistics: None,
             known_players: None,
             players: None,
@@ -139,39 +147,54 @@ impl Readiness {
 }
 
 pub async fn run(settings: Settings, tx: watch::Sender<Snapshot>, store: Store) {
+    tokio::select! {
+        _ = tx.closed() => {},
+        _ = sample_periodically(&settings, &tx, &store) => {},
+        _ = run_actions(&settings, &tx, &store) => {},
+    }
+}
+
+async fn sample_periodically(settings: &Settings, tx: &watch::Sender<Snapshot>, store: &Store) {
     let started = Instant::now();
     let mut readiness = Readiness::default();
     let mut ticks = time::interval(settings.poll_interval);
     ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     loop {
-        tokio::select! {
-            _ = tx.closed() => return,
-            _ = ticks.tick() => {
-                update_snapshot(&tx, &settings, &mut readiness, started.elapsed()).await;
+        ticks.tick().await;
+        update_snapshot(tx, settings, &mut readiness, started.elapsed()).await;
+        store.wake();
+    }
+}
+
+async fn run_actions(settings: &Settings, tx: &watch::Sender<Snapshot>, store: &Store) {
+    loop {
+        store.notified().await;
+        match store.claim(settings.server_id.clone()).await {
+            Ok(Some(mut job)) => {
+                let publish = |operation| {
+                    tx.send_modify(|snapshot| snapshot.operation = Some(operation));
+                };
+                publish(job.operation.clone());
+                if !job.expired {
+                    let (state, reason) =
+                        match GameSettings::load(&settings.config_dir, settings.rcon_port_override)
+                            .await
+                        {
+                            Ok(game) => actions::execute(store, &game, &mut job, publish).await,
+                            Err(_) => (ResultState::Failed, Some("settings_unavailable")),
+                        };
+                    match store.update(&job.operation, state, reason).await {
+                        Ok(operation) => publish(operation),
+                        Err(_) => {
+                            eprintln!("astro-checker: operation result could not be recorded")
+                        }
+                    }
+                }
                 store.wake();
             }
-            _ = store.notified() => {
-                match store.claim(settings.server_id.clone()).await {
-                    Ok(Some(mut job)) => {
-                        let publish = |operation| tx.send_modify(|snapshot| snapshot.operation = Some(operation));
-                        publish(job.operation.clone());
-                        if !job.expired {
-                            let (state, reason) = match GameSettings::load(&settings.config_dir, settings.rcon_port_override).await {
-                                Ok(game) => actions::execute(&store, &game, &mut job, publish).await,
-                                Err(_) => (ResultState::Failed, Some("settings_unavailable")),
-                            };
-                            match store.update(&job.operation, state, reason).await {
-                                Ok(operation) => publish(operation),
-                                Err(_) => eprintln!("astro-checker: operation result could not be recorded"),
-                            }
-                        }
-                        store.wake();
-                    }
-                    Ok(None) => {}
-                    Err(_) => eprintln!("astro-checker: pending operation could not be read"),
-                }
-            }
+            Ok(None) => {}
+            Err(_) => eprintln!("astro-checker: pending operation could not be read"),
         }
     }
 }
@@ -182,6 +205,10 @@ async fn update_snapshot(
     readiness: &mut Readiness,
     elapsed: Duration,
 ) {
+    let probe_start = ProbeStart {
+        utc: Utc::now(),
+        monotonic: Instant::now(),
+    };
     let probe = probe(&settings.config_dir, settings.rcon_port_override).await;
     let players = probe.known_players.as_deref().map(online_players);
     let state = readiness.update(
@@ -197,6 +224,7 @@ async fn update_snapshot(
     });
     let rcon_responded = probe.statistics.is_some();
     let mut snapshot = Snapshot::starting(settings.server_id.clone());
+    snapshot.probe_start = Some(probe_start);
     snapshot.status.local = Local {
         state,
         checked_at: Some(Utc::now()),
@@ -295,6 +323,119 @@ fn has_bound_port(table: &str, port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::Action;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, UdpSocket},
+        sync::Notify,
+        task::JoinSet,
+    };
+
+    #[tokio::test]
+    async fn publishes_a_new_sample_while_a_command_waits_for_its_reply() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rcon = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config_dir =
+            std::env::temp_dir().join(format!("checker-probe-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&config_dir).await.unwrap();
+        tokio::fs::write(
+            config_dir.join("Engine.ini"),
+            format!("[URL]\nPort={}\n", udp.local_addr().unwrap().port()),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            config_dir.join("AstroServerSettings.ini"),
+            "[/Script/Astro.AstroServerSettings]\nConsolePassword=test\n",
+        )
+        .await
+        .unwrap();
+        let settings = Settings {
+            server_id: "sample-test".into(),
+            config_dir: config_dir.clone(),
+            socket: config_dir.join("checker.sock"),
+            state_dir: config_dir.clone(),
+            poll_interval: Duration::from_millis(100),
+            startup_grace: Duration::ZERO,
+            rcon_port_override: Some(rcon.local_addr().unwrap().port()),
+        };
+        let command_received = std::sync::Arc::new(Notify::new());
+        let received = command_received.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let mut clients = JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = rcon.accept() => {
+                        let (socket, _) = result.unwrap();
+                        let received = received.clone();
+                        clients.spawn(async move {
+                            let mut socket = BufReader::new(socket);
+                            let mut line = String::new();
+                            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                            assert_eq!(line, "test\n");
+                            loop {
+                                line.clear();
+                                if socket.read_line(&mut line).await.unwrap() == 0 {
+                                    break;
+                                }
+                                let reply = match line.trim_end() {
+                                    "DSServerStatistics" => r#"{"build":"test","serverName":"test","saveGameName":"current"}"#,
+                                    "DSListPlayers" => r#"{"playerInfo":[]}"#,
+                                    "DSListGames" => r#"{"activeSaveName":"current","gameList":[{"name":"next","date":"test"}]}"#,
+                                    "DSLoadGame \"next\"" => {
+                                        received.notify_one();
+                                        std::future::pending().await
+                                    }
+                                    unexpected => panic!("unexpected RCON command {unexpected}"),
+                                };
+                                socket.write_all(reply.as_bytes()).await.unwrap();
+                            }
+                        });
+                    }
+                    Some(result) = clients.join_next() => result.unwrap(),
+                }
+            }
+        });
+        let (store, lock) = Store::open(&config_dir, &settings.server_id).unwrap();
+        let (tx, mut rx) = watch::channel(Snapshot::starting(settings.server_id.clone()));
+        tasks.spawn(run(settings, tx, store.clone()));
+        time::timeout(
+            Duration::from_secs(3),
+            rx.wait_for(|snapshot| snapshot.status.local.state == LocalState::Ready),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        store
+            .submit(
+                "sample-test".into(),
+                1000,
+                "first".into(),
+                Action::LoadWorld {
+                    name: "next".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        time::timeout(Duration::from_secs(3), command_received.notified())
+            .await
+            .unwrap();
+        let last_checked = rx.borrow().status.local.checked_at;
+        let result = time::timeout(
+            Duration::from_secs(1),
+            rx.wait_for(|snapshot| snapshot.status.local.checked_at > last_checked),
+        )
+        .await;
+        tasks.shutdown().await;
+        drop((store, lock));
+        tokio::fs::remove_dir_all(config_dir).await.unwrap();
+        assert!(
+            result.is_ok_and(|sample| sample.is_ok()),
+            "RCON action blocked periodic health sampling"
+        );
+    }
 
     #[test]
     fn distinguishes_bound_and_connected_udp_sockets() {
