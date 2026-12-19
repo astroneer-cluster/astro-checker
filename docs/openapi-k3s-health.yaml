@@ -1,0 +1,95 @@
+openapi: 3.1.0
+info:
+  title: Astro Checker K3s Health API
+  version: 0.1.0
+  description: |
+    Read-only health listener for astro-router. Enable it with
+    `CHECKER_HEALTH_LISTEN` and configure the Pod UID, server certificate,
+    server key, and dedicated router client CA. The listener rejects missing
+    or untrusted client certificates during the TLS handshake.
+    Other paths return an empty 404. Methods other than GET on /status
+    return an empty 405 with `Allow: GET`.
+servers:
+  - url: https://{server}-checker.astro-servers.svc:8443
+    description: Internal K3s Service for the selected game server.
+    variables:
+      server:
+        default: factory
+        description: Registered game server ID.
+security:
+  - RouterClientCertificate: []
+paths:
+  /status:
+    get:
+      operationId: getK3sHealthStatus
+      summary: Get the latest health observation for the Pod
+      description: |
+        Returns the latest local health snapshot even during startup.
+        The response includes the probe start time and monotonic sample age
+        so the router can assess readiness and freshness.
+      responses:
+        '200':
+          description: The checker's latest health observation.
+          headers:
+            Cache-Control:
+              description: The observation must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example:
+                server_id: factory
+                pod_uid: '99b97c20-1a17-4bca-ae6a-7d947ae95cf9'
+                local:
+                  state: starting
+                  checked_at: null
+                  udp_bound: false
+                  rcon_responded: false
+                  reason: first_check_pending
+                  probe_started_at: null
+                  sample_age_ms: null
+                world: null
+components:
+  securitySchemes:
+    RouterClientCertificate:
+      type: mutualTLS
+      description: A client certificate trusted by the dedicated router control health CA.
+  schemas:
+    HealthStatus:
+      type: object
+      required: [server_id, pod_uid, local, world]
+      properties:
+        server_id: {type: string}
+        pod_uid:
+          type: string
+          description: Current Pod UID supplied by the Kubernetes Downward API.
+        local:
+          $ref: '#/components/schemas/HealthLocal'
+        world:
+          type: [object, 'null']
+          required: [name]
+          properties:
+            name: {type: [string, 'null']}
+    HealthLocal:
+      type: object
+      required: [state, checked_at, udp_bound, rcon_responded, reason, probe_started_at, sample_age_ms]
+      properties:
+        state: {type: string, enum: [starting, ready, degraded]}
+        checked_at:
+          type: [string, 'null']
+          format: date-time
+          description: Completion time of the latest probe in UTC. Null before the first sample.
+        udp_bound: {type: boolean}
+        rcon_responded: {type: boolean}
+        reason: {type: [string, 'null']}
+        probe_started_at:
+          type: [string, 'null']
+          format: date-time
+          description: Probe start time in UTC, captured before loading game settings. Null before the first sample.
+        sample_age_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: Monotonic milliseconds since the probe started, measured at response time. Null before the first sample.
