@@ -1,0 +1,325 @@
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use tokio::{sync::watch, time};
+
+use crate::{
+    actions,
+    config::{GameSettings, Settings},
+    operations::{Operation, ResultState, Store},
+    rcon::{KnownPlayer, Player, Rcon, Saves, Statistics, online_players},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalState {
+    Starting,
+    Ready,
+    Degraded,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Local {
+    pub state: LocalState,
+    pub checked_at: Option<DateTime<Utc>>,
+    pub udp_bound: bool,
+    pub rcon_responded: bool,
+    pub reason: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct External {
+    state: &'static str,
+    checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct World {
+    name: Option<String>,
+    online_players: Option<usize>,
+    max_players: Option<u32>,
+    creative_mode: Option<bool>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Access {
+    has_password: Option<bool>,
+    whitelist_only: Option<bool>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Status {
+    pub server_id: String,
+    pub local: Local,
+    pub external: External,
+    pub server_name: Option<String>,
+    pub build: Option<String>,
+    pub average_fps: Option<f64>,
+    pub access: Option<Access>,
+    pub world: Option<World>,
+}
+
+#[derive(Clone)]
+pub struct Snapshot {
+    pub status: Status,
+    pub statistics: Option<Statistics>,
+    pub known_players: Option<Vec<KnownPlayer>>,
+    pub players: Option<Vec<Player>>,
+    pub saves: Option<Saves>,
+    pub operation: Option<Operation>,
+}
+
+impl Snapshot {
+    pub fn starting(server_id: String) -> Self {
+        Self {
+            status: Status {
+                server_id,
+                local: Local {
+                    state: LocalState::Starting,
+                    checked_at: None,
+                    udp_bound: false,
+                    rcon_responded: false,
+                    reason: Some("first_check_pending"),
+                },
+                external: External {
+                    state: "unknown",
+                    checked_at: None,
+                },
+                server_name: None,
+                build: None,
+                average_fps: None,
+                access: None,
+                world: None,
+            },
+            statistics: None,
+            known_players: None,
+            players: None,
+            saves: None,
+            operation: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Probe {
+    udp_bound: bool,
+    statistics: Option<Statistics>,
+    known_players: Option<Vec<KnownPlayer>>,
+    saves: Option<Saves>,
+    reason: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct Readiness {
+    ever_ready: bool,
+    failures: u32,
+}
+
+impl Readiness {
+    fn update(&mut self, healthy: bool, elapsed: Duration, startup_grace: Duration) -> LocalState {
+        if healthy {
+            self.ever_ready = true;
+            self.failures = 0;
+            return LocalState::Ready;
+        }
+        self.failures = self.failures.saturating_add(1);
+        if !self.ever_ready && elapsed < startup_grace {
+            LocalState::Starting
+        } else if self.ever_ready && self.failures < 3 {
+            LocalState::Ready
+        } else {
+            LocalState::Degraded
+        }
+    }
+}
+
+pub async fn run(settings: Settings, tx: watch::Sender<Snapshot>, store: Store) {
+    let started = Instant::now();
+    let mut readiness = Readiness::default();
+    let mut ticks = time::interval(settings.poll_interval);
+    ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = tx.closed() => return,
+            _ = ticks.tick() => {
+                update_snapshot(&tx, &settings, &mut readiness, started.elapsed()).await;
+                store.wake();
+            }
+            _ = store.notified() => {
+                match store.claim(settings.server_id.clone()).await {
+                    Ok(Some(mut job)) => {
+                        let publish = |operation| tx.send_modify(|snapshot| snapshot.operation = Some(operation));
+                        publish(job.operation.clone());
+                        if !job.expired {
+                            let (state, reason) = match GameSettings::load(&settings.config_dir, settings.rcon_port_override).await {
+                                Ok(game) => actions::execute(&store, &game, &mut job, publish).await,
+                                Err(_) => (ResultState::Failed, Some("settings_unavailable")),
+                            };
+                            match store.update(&job.operation, state, reason).await {
+                                Ok(operation) => publish(operation),
+                                Err(_) => eprintln!("astro-checker: operation result could not be recorded"),
+                            }
+                        }
+                        store.wake();
+                    }
+                    Ok(None) => {}
+                    Err(_) => eprintln!("astro-checker: pending operation could not be read"),
+                }
+            }
+        }
+    }
+}
+
+async fn update_snapshot(
+    tx: &watch::Sender<Snapshot>,
+    settings: &Settings,
+    readiness: &mut Readiness,
+    elapsed: Duration,
+) {
+    let probe = probe(&settings.config_dir, settings.rcon_port_override).await;
+    let players = probe.known_players.as_deref().map(online_players);
+    let state = readiness.update(
+        probe.udp_bound && probe.statistics.is_some(),
+        elapsed,
+        settings.startup_grace,
+    );
+    let world = probe.statistics.as_ref().map(|stats| World {
+        name: stats.save_game_name.clone(),
+        online_players: players.as_ref().map(Vec::len).or(stats.players_in_game),
+        max_players: stats.max_in_game_players,
+        creative_mode: stats.creative_mode,
+    });
+    let rcon_responded = probe.statistics.is_some();
+    let mut snapshot = Snapshot::starting(settings.server_id.clone());
+    snapshot.status.local = Local {
+        state,
+        checked_at: Some(Utc::now()),
+        udp_bound: probe.udp_bound,
+        rcon_responded,
+        reason: probe.reason,
+    };
+    if let Some(stats) = &probe.statistics {
+        snapshot.status.build = Some(stats.build.clone());
+        snapshot.status.server_name = Some(stats.server_name.clone());
+        snapshot.status.average_fps = stats.average_fps;
+        snapshot.status.access = Some(Access {
+            has_password: stats.has_server_password,
+            whitelist_only: stats.is_enforcing_whitelist,
+        });
+    }
+    snapshot.status.world = world;
+    snapshot.statistics = probe.statistics;
+    snapshot.known_players = probe.known_players;
+    snapshot.players = players;
+    snapshot.saves = probe.saves;
+    tx.send_modify(|current| {
+        snapshot.operation = current.operation.take();
+        *current = snapshot;
+    });
+}
+
+async fn probe(config_dir: &Path, rcon_port_override: Option<u16>) -> Probe {
+    let settings = match GameSettings::load(config_dir, rcon_port_override).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            let reason = match error.kind() {
+                io::ErrorKind::NotFound => "settings_missing",
+                io::ErrorKind::PermissionDenied => "settings_unreadable",
+                _ => "settings_invalid",
+            };
+            return Probe {
+                reason: Some(reason),
+                ..Probe::default()
+            };
+        }
+    };
+    let udp = udp_bound(settings.udp_port).await;
+    let udp_bound = matches!(udp, Ok(true));
+    let mut result = Probe {
+        udp_bound,
+        reason: match udp {
+            Ok(true) => None,
+            Ok(false) => Some("udp_port_not_bound"),
+            Err(_) => Some("udp_socket_table_unavailable"),
+        },
+        ..Probe::default()
+    };
+
+    let Ok(mut rcon) = Rcon::connect(&settings).await else {
+        result.reason.get_or_insert("rcon_unavailable");
+        return result;
+    };
+    let Ok(statistics) = rcon.statistics().await else {
+        result.reason.get_or_insert("rcon_statistics_unavailable");
+        return result;
+    };
+    result.statistics = Some(statistics);
+    // Stop using the connection after a failed query. A late reply could
+    // otherwise be mistaken for the response to the next command.
+    if let Ok(players) = rcon.known_players().await {
+        result.known_players = Some(players);
+        result.saves = rcon.saves().await.ok();
+    }
+    result
+}
+
+async fn udp_bound(port: u16) -> io::Result<bool> {
+    let ipv4 = tokio::fs::read_to_string("/proc/net/udp").await?;
+    if has_bound_port(&ipv4, port) {
+        return Ok(true);
+    }
+    match tokio::fs::read_to_string("/proc/net/udp6").await {
+        Ok(ipv6) => Ok(has_bound_port(&ipv6, port)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn has_bound_port(table: &str, port: u16) -> bool {
+    table.lines().skip(1).any(|line| {
+        let mut columns = line.split_whitespace();
+        let local_port = columns
+            .nth(1)
+            .and_then(|addr| addr.rsplit_once(':'))
+            .and_then(|(_, port)| u16::from_str_radix(port, 16).ok());
+        local_port == Some(port) && columns.nth(1) == Some("07")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_bound_and_connected_udp_sockets() {
+        let table = "sl local_address rem_address st\n\
+                     1: 00000000:2249 00000000:0000 07\n\
+                     2: 0100007F:224A 0100007F:1234 01\n";
+        assert!(has_bound_port(table, 8777));
+        assert!(!has_bound_port(table, 8778));
+        assert!(!has_bound_port(table, 8779));
+    }
+
+    #[test]
+    fn applies_startup_grace_and_recovers_after_consecutive_failures() {
+        let mut health = Readiness::default();
+        let grace = Duration::from_secs(30);
+        assert_eq!(
+            health.update(false, Duration::ZERO, grace),
+            LocalState::Starting
+        );
+        assert_eq!(health.update(false, grace, grace), LocalState::Degraded);
+        assert_eq!(health.update(true, grace, grace), LocalState::Ready);
+        for _ in 0..2 {
+            assert_eq!(health.update(false, grace, grace), LocalState::Ready);
+        }
+        assert_eq!(health.update(false, grace, grace), LocalState::Degraded);
+        assert_eq!(health.update(true, grace, grace), LocalState::Ready);
+    }
+}
