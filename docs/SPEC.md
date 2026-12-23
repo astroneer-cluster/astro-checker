@@ -97,3 +97,11 @@ The router and cluster SPECs must define a workload resource-version preconditio
 Currently, `src/monitor.rs` collects health data, `actions.rs` and `operations.rs` execute and store operations, and `rcon.rs` and `web.rs` handle external interfaces. In future changes, incrementally move health decisions and operation policies into the pure domain and let use cases reach the RCON, SQLite, and HTTP adapters through ports. Run the existing tests for RCON communication, readiness decisions, duplicate operations, and recovery.
 
 See the [RCON reference](../../astroneeer-cluster/docs/rcon-reference.md) for commands and limitations by server build.
+
+## Image publication
+
+Publish `ghcr.io/astroneer-cluster/astro-checker` through GitHub Actions from this repository. Pull requests to main and pushes to main run Rust checks and native Linux amd64 and arm64 image builds without publishing. Start the default server with isolated writable state and confirm the Unix socket answers a readiness request without a live game.
+
+A version tag such as `v0.1.0` on reviewed main history publishes that tag after both smoke tests and Rust checks pass. A manual build on main may publish `sha-<full commit>` for an image-only request. Verify the index digest, both platforms and their source revisions. Preserve existing version tags on retry and fail on conflicts or indeterminate registry errors. Report anonymous pull access separately.
+
+For a release, publish English GitHub Release notes after image verification. Include operator-facing changes, tagged and digest-pinned pulls, source and verification links, and remaining limitations. Resume partial releases without duplicating or overwriting published artifacts. Publication does not deploy workloads.

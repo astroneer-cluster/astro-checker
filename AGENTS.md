@@ -38,6 +38,8 @@ Use the [Astroneer Cluster board](https://github.com/orgs/astroneer-cluster/proj
 
 See `docs/PRD.md` for service requirements and `docs/SPEC.md` for contracts. When working in the parent workspace, also consult its `AGENTS.md` and `../astroneeer-cluster/docs/SPEC.md`.
 
+Use the [astro-checker release skill](.agents/skills/astro-checker-release/SKILL.md) for English release notes and GitHub Packages image publication.
+
 For assignments from the orchestrator involving game health, RCON, or the checker API, update this directory's source, tests, and documentation. If checker responses or state semantics change, tell the orchestrator what `astro-api` and `astro-router` need to update. Report changed files, contract changes, test results, and anything left unverified.
 
 - Use TDD. Start with tests that reproduce health decisions, RCON boundary behavior, or command state transitions. Control dependencies outside the cluster with mock loopback responses.
