@@ -52,3 +52,9 @@ docker build -t astro-checker:local .
 
 - See the [PRD](docs/PRD.md) for requirements and acceptance criteria.
 - See [AGENTS.md](AGENTS.md) for development practices and verification scope.
+
+## Contributing and license
+
+Read the [contribution guide](CONTRIBUTING.md) to report an issue, verify a change, or open a pull request.
+
+The original work in this repository is available under the [MIT license](LICENSE).
