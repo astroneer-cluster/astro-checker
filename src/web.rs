@@ -344,7 +344,9 @@ async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, 
             ],
             Some(last) => {
                 let mut events = Vec::new();
-                if last.status.local.checked_at != snapshot.status.local.checked_at {
+                if last.status.local.checked_at != snapshot.status.local.checked_at
+                    || last.status.last_saved_at != snapshot.status.last_saved_at
+                {
                     events.push(
                         Event::default()
                             .event("status.updated")

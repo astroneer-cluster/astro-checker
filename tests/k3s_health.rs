@@ -83,6 +83,31 @@ fn enabled_listener_refuses_incomplete_configuration() {
         .assert_startup_failed("CHECKER_POD_UID");
 }
 
+#[tokio::test]
+async fn unix_status_reports_only_complete_events_from_the_bounded_log_tail() {
+    let checker = Checker::spawn(&[("CHECKER_GAME_LOG", "events.log")], |dir| {
+        let mut events = "x".repeat(65536);
+        events.push_str("\n2026-12-25T12:00:00Z Game saved!\n");
+        events.push_str("2026-12-25T12:00:01Z Game saved!");
+        fs::write(dir.join("events.log"), events).unwrap();
+    });
+    let status = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(mut socket) = UnixStream::connect(checker.dir.join("checker.sock")).await {
+                let status = status_body(&request(&mut socket, "GET", "/status").await.unwrap());
+                if !status["last_saved_at"].is_null() {
+                    break status;
+                }
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status["last_saved_at"], "2026-12-25T12:00:00Z");
+    assert_eq!(status["local"]["reason"], "settings_missing");
+}
+
 struct Certificates {
     server_ca: Certificate,
     server: Certificate,
@@ -263,6 +288,8 @@ async fn https_serves_only_status_to_the_router_ca_and_preserves_unix_status() {
     assert_eq!(first["local"]["rcon_responded"], false);
     assert_eq!(first["local"]["reason"], "settings_missing");
     assert!(first["world"].is_null());
+    assert!(first.get("fps_history").is_none());
+    assert!(first.get("last_saved_at").is_none());
     let started_at =
         chrono::DateTime::parse_from_rfc3339(first["local"]["probe_started_at"].as_str().unwrap())
             .unwrap();
@@ -301,6 +328,9 @@ async fn https_serves_only_status_to_the_router_ca_and_preserves_unix_status() {
         .unwrap();
     let unix = status_body(&request(&mut socket, "GET", "/status").await.unwrap());
     assert_eq!(unix["server_id"], "test-server");
+    assert_eq!(unix["fps_history"]["sample_count"], 0);
+    assert_eq!(unix["fps_history"]["recent"], serde_json::json!([]));
+    assert!(unix["last_saved_at"].is_null());
     assert!(unix.get("pod_uid").is_none());
     assert!(unix["local"].get("probe_started_at").is_none());
     assert!(unix["local"].get("sample_age_ms").is_none());
@@ -376,6 +406,7 @@ async fn management_checks_certificate_delegation_permissions_and_server_scope()
     .await
     .unwrap();
     assert_eq!(status_body(&ready)["server_id"], "test-server");
+    assert_eq!(status_body(&ready)["fps_history"]["window_seconds"], 3600);
 
     for identity in [None, Some((&certs.router, &certs.router_key))] {
         let client = certs.connector(identity);
