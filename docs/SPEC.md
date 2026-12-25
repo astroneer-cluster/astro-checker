@@ -15,6 +15,14 @@
 
 See the [Unix socket OpenAPI reference](openapi.yaml) for request and response schemas.
 
+## Gameplay performance history
+
+The Unix and management status responses include optional `fps_history` and `last_saved_at` fields. The separate router health listener keeps its existing schema. Reuse the periodic probe's FPS and online player count without additional RCON traffic. Include only occupied samples with finite nonnegative FPS, skipping missing values. Retain at most 3600 samples in memory for the last 3600 seconds, measured by a monotonic clock. Expose `window_seconds`, `sample_count`, `min_fps`, `average_fps` and up to 12 `recent` samples in observation order, each with a UTC RFC 3339 `timestamp`, `fps` and `online_players`. An empty window has zero samples, null aggregates and an empty list. Restarting the checker clears history. The current `average_fps` keeps its existing meaning.
+
+When configured, `CHECKER_GAME_LOG` names a trusted local read-only regular file containing one event per line in the form `2026-12-25T12:03:04Z Game saved!`. Only complete exact save events with a valid RFC 3339 timestamp are eligible. Report the latest observed save time in UTC, or null when unavailable. The default deployment has no log source. Do not infer timestamps from RCON save names or dates. Bound reads to the last 64 KiB and keep log I/O independent of readiness and command processing.
+
+Verify idle and missing samples, expiry, capacity, aggregates, bounded recent output, log parsing and unchanged RCON queries. The API and CLI consumers must accept both previous and extended status responses. Track coordinated delivery in astroneer-cluster/orchestrator#32.
+
 ## K3s health API
 
 Set `CHECKER_HEALTH_LISTEN` to a TCP socket address to enable the separate HTTPS listener. The K3s Service uses TCP `8443`. When enabled, require `CHECKER_POD_UID` from the Downward API field `metadata.uid`, plus PEM files at `CHECKER_HEALTH_TLS_CERT_FILE`, `CHECKER_HEALTH_TLS_KEY_FILE`, and `CHECKER_HEALTH_CLIENT_CA_FILE`. The client CA issues certificates dedicated to router control health access. Require a valid client certificate during the TLS handshake. Reject startup if the enabled listener has incomplete configuration, invalid TLS material, or a bind failure.

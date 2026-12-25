@@ -12,6 +12,7 @@ pub struct Settings {
     pub poll_interval: Duration,
     pub startup_grace: Duration,
     pub rcon_port_override: Option<u16>,
+    pub game_log: Option<PathBuf>,
 }
 
 pub fn socket_path() -> PathBuf {
@@ -48,6 +49,9 @@ impl Settings {
             poll_interval: duration("CHECKER_POLL_SECS", 10, 1, 300)?,
             startup_grace: duration("CHECKER_STARTUP_GRACE_SECS", 300, 0, 3600)?,
             rcon_port_override,
+            game_log: env::var_os("CHECKER_GAME_LOG")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
         })
     }
 }

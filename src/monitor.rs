@@ -15,6 +15,11 @@ use crate::{
     rcon::{KnownPlayer, Player, Rcon, Saves, Statistics, online_players},
 };
 
+mod fps;
+mod save_log;
+
+use fps::{FpsHistory, FpsSummary};
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalState {
@@ -60,6 +65,8 @@ pub struct Status {
     pub server_name: Option<String>,
     pub build: Option<String>,
     pub average_fps: Option<f64>,
+    fps_history: FpsSummary,
+    pub last_saved_at: Option<DateTime<Utc>>,
     pub access: Option<Access>,
     pub world: Option<World>,
 }
@@ -100,6 +107,8 @@ impl Snapshot {
                 server_name: None,
                 build: None,
                 average_fps: None,
+                fps_history: FpsSummary::default(),
+                last_saved_at: None,
                 access: None,
                 world: None,
             },
@@ -151,18 +160,27 @@ pub async fn run(settings: Settings, tx: watch::Sender<Snapshot>, store: Store) 
         _ = tx.closed() => {},
         _ = sample_periodically(&settings, &tx, &store) => {},
         _ = run_actions(&settings, &tx, &store) => {},
+        _ = save_log::watch(&settings, &tx) => {},
     }
 }
 
 async fn sample_periodically(settings: &Settings, tx: &watch::Sender<Snapshot>, store: &Store) {
     let started = Instant::now();
     let mut readiness = Readiness::default();
+    let mut history = FpsHistory::default();
     let mut ticks = time::interval(settings.poll_interval);
     ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     loop {
         ticks.tick().await;
-        update_snapshot(tx, settings, &mut readiness, started.elapsed()).await;
+        update_snapshot(
+            tx,
+            settings,
+            &mut readiness,
+            &mut history,
+            started.elapsed(),
+        )
+        .await;
         store.wake();
     }
 }
@@ -206,6 +224,7 @@ async fn update_snapshot(
     tx: &watch::Sender<Snapshot>,
     settings: &Settings,
     readiness: &mut Readiness,
+    history: &mut FpsHistory,
     elapsed: Duration,
 ) {
     let probe_start = ProbeStart {
@@ -226,11 +245,12 @@ async fn update_snapshot(
         creative_mode: stats.creative_mode,
     });
     let rcon_responded = probe.statistics.is_some();
+    let checked_at = Utc::now();
     let mut snapshot = Snapshot::starting(settings.server_id.clone());
     snapshot.probe_start = Some(probe_start);
     snapshot.status.local = Local {
         state,
-        checked_at: Some(Utc::now()),
+        checked_at: Some(checked_at),
         udp_bound: probe.udp_bound,
         rcon_responded,
         reason: probe.reason,
@@ -244,6 +264,12 @@ async fn update_snapshot(
             whitelist_only: stats.is_enforcing_whitelist,
         });
     }
+    snapshot.status.fps_history = history.record(
+        Instant::now(),
+        checked_at,
+        snapshot.status.average_fps,
+        world.as_ref().and_then(|world| world.online_players),
+    );
     snapshot.status.world = world;
     snapshot.statistics = probe.statistics;
     snapshot.known_players = probe.known_players;
@@ -251,6 +277,7 @@ async fn update_snapshot(
     snapshot.saves = probe.saves;
     tx.send_modify(|current| {
         snapshot.operation = current.operation.take();
+        snapshot.status.last_saved_at = current.status.last_saved_at;
         *current = snapshot;
     });
 }
@@ -361,6 +388,7 @@ mod tests {
             poll_interval: Duration::from_millis(100),
             startup_grace: Duration::ZERO,
             rcon_port_override: Some(rcon.local_addr().unwrap().port()),
+            game_log: None,
         };
         let command_received = std::sync::Arc::new(Notify::new());
         let received = command_received.clone();
@@ -383,8 +411,8 @@ mod tests {
                                     break;
                                 }
                                 let reply = match line.trim_end() {
-                                    "DSServerStatistics" => r#"{"build":"test","serverName":"test","saveGameName":"current"}"#,
-                                    "DSListPlayers" => r#"{"playerInfo":[]}"#,
+                                    "DSServerStatistics" => r#"{"build":"test","serverName":"test","saveGameName":"current","averageFPS":29.5}"#,
+                                    "DSListPlayers" => r#"{"playerInfo":[{"playerGuid":"1","playerName":"test","inGame":true}]}"#,
                                     "DSListGames" => r#"{"activeSaveName":"current","gameList":[{"name":"next","date":"test"}]}"#,
                                     "DSLoadGame \"next\"" => {
                                         received.notify_one();
@@ -410,6 +438,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let status = serde_json::to_value(&rx.borrow().status).unwrap();
+        assert_eq!(status["fps_history"]["sample_count"], 1);
+        assert_eq!(status["fps_history"]["min_fps"], 29.5);
+        assert_eq!(status["fps_history"]["recent"][0]["online_players"], 1);
         store
             .submit(
                 "sample-test".into(),
@@ -438,6 +470,73 @@ mod tests {
             result.is_ok_and(|sample| sample.is_ok()),
             "RCON action blocked periodic health sampling"
         );
+    }
+
+    #[test]
+    fn save_log_uses_complete_timestamped_events_only() {
+        let log = b"2026-12-25T21:03:04+09:00 Game saved!\r\n\
+                    2026-12-25T12:03:05Z Player 'Game saved!' joined\n\
+                    invalid Game saved!\n\
+                    2026-12-25T12:03:06Z Game saved!";
+        let time = save_log::latest(log, false).unwrap();
+        assert_eq!(time.to_rfc3339(), "2026-12-25T12:03:04+00:00");
+        assert!(save_log::latest(log, true).is_none());
+    }
+
+    #[test]
+    fn fps_history_excludes_idle_and_invalid_samples_and_expires_old_values() {
+        let mut history = FpsHistory::default();
+        let now = Instant::now();
+        let observe = |history: &mut FpsHistory, secs, fps, players| {
+            history.record(now + Duration::from_secs(secs), Utc::now(), fps, players)
+        };
+        observe(&mut history, 0, Some(30.0), Some(1));
+        observe(&mut history, 1, Some(3.0), Some(0));
+        observe(&mut history, 2, Some(4.0), None);
+        observe(&mut history, 3, Some(f64::NAN), Some(1));
+        observe(&mut history, 4, Some(-1.0), Some(1));
+        let summary = observe(&mut history, 5, Some(20.0), Some(2));
+        assert_eq!(summary.sample_count, 2);
+        assert_eq!(summary.min_fps, Some(20.0));
+        assert_eq!(summary.average_fps, Some(25.0));
+        assert_eq!(summary.recent[1].online_players, 2);
+        let summary = observe(&mut history, 3600, None, None);
+        assert_eq!(summary.sample_count, 1);
+        let summary = observe(&mut history, 3605, None, None);
+        assert_eq!(summary.sample_count, 0);
+        assert_eq!(summary.min_fps, None);
+        assert_eq!(summary.average_fps, None);
+        assert!(summary.recent.is_empty());
+    }
+
+    #[test]
+    fn fps_summary_limits_recent_samples_without_losing_earlier_minimum() {
+        let mut history = FpsHistory::default();
+        let now = Instant::now();
+        for fps in 1..=15 {
+            history.record(now, Utc::now(), Some(f64::from(fps)), Some(1));
+        }
+        let summary = history.record(now, Utc::now(), None, None);
+        assert_eq!(summary.sample_count, 15);
+        assert_eq!(summary.min_fps, Some(1.0));
+        assert_eq!(summary.average_fps, Some(8.0));
+        assert_eq!(summary.recent.len(), 12);
+        assert_eq!(summary.recent[0].fps, 4.0);
+        assert_eq!(summary.recent[11].fps, 15.0);
+    }
+
+    #[test]
+    fn fps_history_is_bounded_even_at_high_poll_rates() {
+        let mut history = FpsHistory::default();
+        let now = Instant::now();
+        history.record(now, Utc::now(), Some(1.0), Some(1));
+        for _ in 0..3600 {
+            history.record(now, Utc::now(), Some(30.08), Some(1));
+        }
+        let summary = history.record(now, Utc::now(), None, None);
+        assert_eq!(summary.sample_count, 3600);
+        assert_eq!(summary.min_fps, Some(30.08));
+        assert_eq!(summary.average_fps, Some(30.08));
     }
 
     #[test]

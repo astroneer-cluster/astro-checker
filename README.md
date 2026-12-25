@@ -18,6 +18,8 @@ curl --unix-socket run/checker.sock http://localhost/readyz
 
 `astro-checker serve` starts the checker process, and `astro-checker health` checks `/readyz` on the same socket. Compose runs `health` as the container health check. The [SPEC](docs/SPEC.md) covers status queries, player and save lists, and supported RCON operations.
 
+The Unix and management status responses summarize occupied FPS samples for the last hour. To display a save timestamp, point `CHECKER_GAME_LOG` at a trusted read-only event file using the [documented format](docs/SPEC.md#gameplay-performance-history). Without that source, `last_saved_at` is null.
+
 For K3s, enable the mutually authenticated HTTPS status listener for `astro-router` with `CHECKER_HEALTH_LISTEN`. Configure the Pod UID, server certificate chain and key, and dedicated router client CA before starting the checker. See the [K3s health API contract](docs/SPEC.md#k3s-health-api). For authenticated `astro-api` calls, enable the separate [K3s management listener](docs/SPEC.md#k3s-management-api).
 
 ## Swagger API reference

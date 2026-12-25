@@ -273,7 +273,7 @@ paths:
       summary: Stream checker updates as server-sent events
       description: |
         The stream starts with a snapshot event and sends live updates.
-        Status checks emit status.updated. Change notifications for players
+        Status checks and newly observed save timestamps emit status.updated. Change notifications for players
         and saves carry the server ID and check timestamp. Operation
         notifications carry the operation ID, state, server ID, and update
         timestamp. A keepalive comment is sent after 15 seconds without an
@@ -355,6 +355,9 @@ components:
         server_name: {type: [string, 'null']}
         build: {type: [string, 'null']}
         average_fps: {type: [number, 'null']}
+        fps_history:
+          $ref: '#/components/schemas/FpsHistory'
+        last_saved_at: {type: [string, 'null'], format: date-time}
         access:
           anyOf:
             - $ref: '#/components/schemas/Access'
@@ -363,6 +366,24 @@ components:
           anyOf:
             - $ref: '#/components/schemas/World'
             - type: 'null'
+    FpsHistory:
+      type: object
+      required: [window_seconds, sample_count, min_fps, average_fps, recent]
+      properties:
+        window_seconds: {type: integer, const: 3600}
+        sample_count: {type: integer, minimum: 0, maximum: 3600}
+        min_fps: {type: [number, 'null'], minimum: 0}
+        average_fps: {type: [number, 'null'], minimum: 0}
+        recent:
+          type: array
+          maxItems: 12
+          items:
+            type: object
+            required: [timestamp, fps, online_players]
+            properties:
+              timestamp: {type: string, format: date-time}
+              fps: {type: number, minimum: 0}
+              online_players: {type: integer, minimum: 1}
     Local:
       type: object
       required: [state, checked_at, udp_bound, rcon_responded, reason]
