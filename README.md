@@ -1,5 +1,13 @@
 # astro-checker
 
+[![Image build](https://github.com/astroneer-cluster/astro-checker/actions/workflows/image.yml/badge.svg?branch=main)](https://github.com/astroneer-cluster/astro-checker/actions/workflows/image.yml)
+[![Release](https://img.shields.io/github/v/release/astroneer-cluster/astro-checker)](https://github.com/astroneer-cluster/astro-checker/releases)
+[![Docker image](https://img.shields.io/badge/GHCR-astro--checker-2496ED?logo=docker&logoColor=white)](https://github.com/astroneer-cluster/astro-checker/pkgs/container/astro-checker)
+[![Platforms](https://img.shields.io/badge/platforms-linux%2Famd64%20%7C%20linux%2Farm64-555)](https://github.com/astroneer-cluster/astro-checker/pkgs/container/astro-checker)
+[![GitHub issues](https://img.shields.io/github/issues/astroneer-cluster/astro-checker)](https://github.com/astroneer-cluster/astro-checker/issues)
+[![License](https://img.shields.io/github/license/astroneer-cluster/astro-checker)](https://github.com/astroneer-cluster/astro-checker/blob/main/LICENSE)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/smallmiro)
+
 A Rust service that checks Astroneer dedicated server health and runs administrative operations. It shares the game server's network namespace and determines local readiness by checking the game UDP port binding and loopback RCON response. Verify external game connectivity separately.
 
 The checker serves its API over a Unix socket. It records administrative requests and results in SQLite and streams status and operation updates over SSE.
