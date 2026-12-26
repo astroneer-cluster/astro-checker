@@ -14,7 +14,7 @@ The checker serves its full API over a Unix socket. On K3s, two optional mutual 
 
 ## Running and verifying the checker
 
-[Install the server](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/dedicated-server.md#create-and-start-a-project) first. Then run these commands from its directory, such as `~/.astroneer/servers/astroneer-main`. The checker reads the game's `Engine.ini` and `AstroServerSettings.ini` from `/config`. The user who installed the server needs read access to them and write access to `run` and `checker-data`.
+[Install the server](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/guides/dedicated-server.md#create-and-start-a-project) first. Then run these commands from its directory, such as `~/.astroneer/servers/astroneer-main`. The checker reads the game's `Engine.ini` and `AstroServerSettings.ini` from `/config`. The user who installed the server needs read access to them and write access to `run` and `checker-data`.
 
 ```sh
 docker compose --project-name "$(basename "$PWD")" -f compose.yml -f compose.checker.yml up -d
