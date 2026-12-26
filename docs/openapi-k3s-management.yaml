@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Astro Checker K3s Management API
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Internal HTTPS API for the authenticated astro-api workload. Missing or
     untrusted workload client certificates fail during the TLS handshake.

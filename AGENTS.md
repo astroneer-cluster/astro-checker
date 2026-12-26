@@ -47,5 +47,5 @@ For assignments from the orchestrator involving game health, RCON, or the checke
 - Use DDD to model readiness, worlds, players, and command operations in the checker's own terms. Use Clean Architecture to separate state transitions and use cases from RCON, SQLite, and Axum adapters.
 - Use design patterns where they clarify what may change or what to test. For example, use the Adapter pattern for RCON or persistence to limit how much use cases depend directly on external interfaces. Choose the level of abstraction the problem requires.
 - Apply Clean Code to make timeouts and uncertainty about command delivery or execution outcomes explicit. Keep passwords, raw authentication data, and arbitrary console input out of APIs and logs.
-- Keep the Unix socket usable. When adding the cluster API, verify the permission boundary between management and read-only health endpoints.
+- Keep the Unix socket usable. When changing the HTTPS listeners, verify the permission boundary between the management and read-only health endpoints.
 - Check formatting, tests with the lockfile, Clippy, and the Docker image build.

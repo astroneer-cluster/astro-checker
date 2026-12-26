@@ -1,14 +1,15 @@
 openapi: 3.1.0
 info:
   title: Astro Checker Unix Socket API
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Local readiness, RCON snapshots, and administrative operations over HTTP
     on the checker Unix domain socket. The Compose host path is
     `run/checker.sock` relative to the server directory. `CHECKER_SOCKET`
     selects the socket path in the checker process.
     Socket filesystem permissions control access. Action submission also
-    checks the peer UID. The K3s HTTPS health listener has a separate contract.
+    checks the peer UID. The K3s HTTPS health and management listeners have
+    separate contracts.
 servers:
   - url: http://localhost
     description: HTTP URL used with curl --unix-socket. The checker has no TCP listener for this API.

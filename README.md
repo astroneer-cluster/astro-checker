@@ -10,16 +10,14 @@
 
 A Rust service that checks Astroneer dedicated server health and runs administrative operations. It shares the game server's network namespace and determines local readiness by checking the game UDP port binding and loopback RCON response. Verify external game connectivity separately.
 
-The checker serves its API over a Unix socket. It records administrative requests and results in SQLite and streams status and operation updates over SSE.
+The checker serves its full API over a Unix socket. On K3s, two optional mutual TLS listeners serve health to `astro-router` and management calls to `astro-api`. The checker records administrative requests and results in SQLite and streams status and operation updates over SSE.
 
 ## Running and verifying the checker
 
-In the workspace's `servers/<server-name>/` directory, use `compose.yml` and `compose.checker.yml` together. The checker reads the game's `Engine.ini` and `AstroServerSettings.ini` from `/config`. See the [Compose health check guide](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/server-healthcheck.md#run-the-rust-checker) for setup and INI configuration.
+[Install the server](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/dedicated-server.md#create-and-start-a-project) first. Then run these commands from its directory, such as `~/.astroneer/servers/astroneer-main`. The checker reads the game's `Engine.ini` and `AstroServerSettings.ini` from `/config`. The user who installed the server needs read access to them and write access to `run` and `checker-data`.
 
 ```sh
-mkdir -p -m 0700 run checker-data
-export CHECKER_UID="$(id -u)" CHECKER_GID="$(id -g)"
-docker compose -f compose.yml -f compose.checker.yml up -d --build
+docker compose --project-name "$(basename "$PWD")" -f compose.yml -f compose.checker.yml up -d
 curl --unix-socket run/checker.sock http://localhost/status
 curl --unix-socket run/checker.sock http://localhost/readyz
 ```

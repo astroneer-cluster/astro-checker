@@ -2,7 +2,18 @@
 
 ## Runtime contract
 
-`astro-checker serve` queries RCON over the loopback interface it shares with the game. It uses `CHECKER_SERVER_ID` to identify the server and reads the UDP port and RCON settings from the INI files in `CHECKER_CONFIG_DIR`. Set `CHECKER_SOCKET` to choose the API socket and `CHECKER_STATE_DIR` to choose the operation database directory. The existing Compose setup uses `run/checker.sock` on the host.
+`astro-checker serve` queries RCON over the loopback interface it shares with the game. It reads the UDP port and RCON settings from the game's INI files. The Compose setup uses `run/checker.sock` on the host.
+
+| Variable | Meaning and default |
+| --- | --- |
+| `CHECKER_SERVER_ID` | Server ID. Required. |
+| `CHECKER_CONFIG_DIR` | Directory of the INI files. `/config` |
+| `CHECKER_SOCKET` | API socket. `/run/astroneer-checker/checker.sock` |
+| `CHECKER_STATE_DIR` | Directory of the operation database. The directory of the socket |
+| `CHECKER_POLL_SECS` | Probe interval from 1 to 300 seconds. `10` |
+| `CHECKER_STARTUP_GRACE_SECS` | Time for the first start, from 0 to 3600 seconds. `300` |
+| `CHECKER_RCON_PORT` | Overrides `ConsolePort` of the INI file. Without either, the checker uses 1234. |
+| `CHECKER_GAME_LOG` | Optional [event file for save times](#gameplay-performance-history) |
 
 ## API and health decisions
 
@@ -13,15 +24,35 @@
 | `GET /rcon/statistics` · `GET /rcon/players` · `GET /rcon/saves` · `GET /rcon/commands` | Return full statistics, player history, saves, and the list of supported commands. |
 | `POST /actions` · `GET /operations/{id}` · `GET /events` | Record operator requests as SQLite operations and provide operation results and SSE events. Action submissions require `Idempotency-Key`. |
 
-See the [Unix socket OpenAPI reference](openapi.yaml) for request and response schemas.
+See the [Unix socket OpenAPI reference](openapi.yaml) for request and response schemas and the [RCON reference](rcon-reference.md) for the actions. `ready` covers the local game only. [External reachability](external-checks.md) needs its own check.
+
+The checker reports `starting` until the INI files exist and the game answers, for at most the startup grace time. After that, three consecutive failures change `ready` to `degraded`.
+
+### Operations
+
+Each server accepts up to 16 queued operations. An operation that waits longer than 60 seconds ends as `cancelled` with the reason `queue_deadline_expired`. One task runs the status queries and the commands in order.
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> dispatching: Worker takes the operation
+    queued --> cancelled: Queue deadline or checker restart
+    dispatching --> sent: Command sent over RCON
+    dispatching --> failed: Connection or target check fails
+    dispatching --> succeeded: Requested state already applies
+    dispatching --> unknown: Checker restart or unclear result
+    sent --> succeeded: Follow-up read confirms the result
+    sent --> failed: Server rejects the command
+    sent --> unknown: Deadline or checker restart
+```
+
+The checker never repeats a command whose result is unclear. `DSSaveGame` returns before the save is complete, so `sent` confirms only the transmission. When the save list cannot distinguish the command from an automatic save, the result is `unknown`. A slow event stream may receive only the latest value. Read the operation again after a reconnect.
 
 ## Gameplay performance history
 
-The Unix and management status responses include optional `fps_history` and `last_saved_at` fields. The separate router health listener keeps its existing schema. Reuse the periodic probe's FPS and online player count without additional RCON traffic. Include only occupied samples with finite nonnegative FPS, skipping missing values. Retain at most 3600 samples in memory for the last 3600 seconds, measured by a monotonic clock. Expose `window_seconds`, `sample_count`, `min_fps`, `average_fps` and up to 12 `recent` samples in observation order, each with a UTC RFC 3339 `timestamp`, `fps` and `online_players`. An empty window has zero samples, null aggregates and an empty list. Restarting the checker clears history. The current `average_fps` keeps its existing meaning.
+The Unix and management status responses include `fps_history` and `last_saved_at`. Checker v0.1.0 omits both, so consumers must accept either form. The router health listener does not include them. Reuse the periodic probe's FPS and online player count without additional RCON traffic. Include only occupied samples with finite nonnegative FPS, skipping missing values. Retain at most 3600 samples in memory for the last 3600 seconds, measured by a monotonic clock. Expose `window_seconds`, `sample_count`, `min_fps`, `average_fps` and up to 12 `recent` samples in observation order, each with a UTC RFC 3339 `timestamp`, `fps` and `online_players`. An empty window has zero samples, null aggregates and an empty list. Restarting the checker clears history.
 
 When configured, `CHECKER_GAME_LOG` names a trusted local read-only regular file containing one event per line in the form `2026-12-25T12:03:04Z Game saved!`. Only complete exact save events with a valid RFC 3339 timestamp are eligible. Report the latest observed save time in UTC, or null when unavailable. The default deployment has no log source. Do not infer timestamps from RCON save names or dates. Bound reads to the last 64 KiB and keep log I/O independent of readiness and command processing.
-
-Verify idle and missing samples, expiry, capacity, aggregates, bounded recent output, log parsing and unchanged RCON queries. The API and CLI consumers must accept both previous and extended status responses. Track coordinated delivery in astroneer-cluster/orchestrator#32.
 
 ## K3s health API
 
@@ -102,9 +133,9 @@ The router and cluster SPECs must define a workload resource-version preconditio
 
 ## Source boundaries and verification
 
-Currently, `src/monitor.rs` collects health data, `actions.rs` and `operations.rs` execute and store operations, and `rcon.rs` and `web.rs` handle external interfaces. In future changes, incrementally move health decisions and operation policies into the pure domain and let use cases reach the RCON, SQLite, and HTTP adapters through ports. Run the existing tests for RCON communication, readiness decisions, duplicate operations, and recovery.
+`src/monitor.rs` samples health, `monitor/fps.rs` keeps the FPS history and `monitor/save_log.rs` reads save events. `actions.rs` and `operations.rs` execute and store operations. `rcon.rs` talks to the game. `web.rs` serves the Unix socket and the management routes, `health_api.rs` serves the router health route and `internal_https.rs` holds the mutual TLS listeners. In future changes, incrementally move health decisions and operation policies into the pure domain and let use cases reach the RCON, SQLite, and HTTP adapters through ports. Run the existing tests for RCON communication, readiness decisions, duplicate operations, and recovery.
 
-See the [RCON reference](../../astroneeer-cluster/docs/rcon-reference.md) for commands and limitations by server build.
+See the [RCON reference](rcon-reference.md) for commands and limitations by server build.
 
 ## Image publication
 
