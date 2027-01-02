@@ -223,12 +223,22 @@ async fn run_actions(settings: &Settings, tx: &watch::Sender<Snapshot>, store: &
                             Ok(game) => actions::execute(store, &game, &mut job, publish).await,
                             Err(_) => (ResultState::Failed, Some("settings_unavailable")),
                         };
-                    match store.update(&job.operation, state, reason).await {
-                        Ok(operation) => publish(operation),
-                        Err(_) => {
-                            eprintln!("astro-checker: operation result could not be recorded")
+                    // Only retry the conditional write. Repeating the action could
+                    // send a second command after an uncertain RCON delivery.
+                    let mut delay = Duration::from_millis(100);
+                    let recorded = loop {
+                        match store.update(&job.operation, state, reason).await {
+                            Ok(operation) => break operation,
+                            Err(_) => {
+                                eprintln!(
+                                    "astro-checker: operation result could not be recorded, retrying in {delay:?}"
+                                );
+                                time::sleep(delay).await;
+                                delay = (delay * 2).min(Duration::from_secs(5));
+                            }
                         }
-                    }
+                    };
+                    publish(recorded);
                 }
                 store.wake();
             }
@@ -385,6 +395,186 @@ mod tests {
         let local = serde_json::to_value(snapshot.timed_local()).unwrap();
         for key in ["probe_started_at", "checked_at", "sample_age_ms"] {
             assert_eq!(local.get(key), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_a_failed_result_write_without_reclaiming_the_job() {
+        let dir = std::env::temp_dir().join(format!("checker-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let server = "storage-test";
+        let (store, lock) = Store::open(&dir, server).unwrap();
+        let settings = Settings {
+            server_id: server.into(),
+            config_dir: dir.clone(),
+            socket: dir.join("checker.sock"),
+            state_dir: dir.clone(),
+            poll_interval: Duration::from_secs(10),
+            startup_grace: Duration::ZERO,
+            rcon_port_override: None,
+            game_log: None,
+        };
+        let db = rusqlite::Connection::open(dir.join("operations.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_result BEFORE UPDATE ON operations
+            WHEN NEW.state = 'failed' BEGIN SELECT RAISE(FAIL, 'storage unavailable'); END;",
+        )
+        .unwrap();
+        let (tx, mut rx) = watch::channel(Snapshot::starting(server.into()));
+        let queue = store.clone();
+        let worker = tokio::spawn(async move { run_actions(&settings, &tx, &queue).await });
+        let submitted = store
+            .submit(
+                server.into(),
+                crate::operations::Actor::Unix(1000),
+                "first".into(),
+                Action::ShutdownServer {},
+                true,
+            )
+            .await
+            .unwrap();
+        time::timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|snapshot| {
+                snapshot
+                    .operation
+                    .as_ref()
+                    .is_some_and(|op| op.state == "dispatching")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        time::sleep(Duration::from_millis(150)).await;
+        db.execute_batch("DROP TRIGGER reject_result").unwrap();
+        time::timeout(
+            Duration::from_secs(2),
+            rx.wait_for(|snapshot| {
+                snapshot
+                    .operation
+                    .as_ref()
+                    .is_some_and(|op| op.state == "failed")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let result = store
+            .get(server.into(), submitted.operation.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.reason.as_deref(), Some("settings_unavailable"));
+        worker.abort();
+        let _ = worker.await;
+        drop((store, db, lock));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn uncertain_delivery_is_recorded_once_after_storage_recovers() {
+        for (timing, failed_state) in [
+            ("BEFORE", "sent"),
+            ("BEFORE", "failed"),
+            ("AFTER", "sent"),
+            ("AFTER", "failed"),
+        ] {
+            let dir = std::env::temp_dir().join(format!("checker-rcon-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("Engine.ini"), "[URL]\nPort=8777\n").unwrap();
+            std::fs::write(
+                dir.join("AstroServerSettings.ini"),
+                "[/Script/Astro.AstroServerSettings]\nConsolePassword=test\n",
+            )
+            .unwrap();
+            let rcon = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let settings = Settings {
+                server_id: "test".into(),
+                config_dir: dir.clone(),
+                socket: dir.join("checker.sock"),
+                state_dir: dir.clone(),
+                poll_interval: Duration::from_secs(10),
+                startup_grace: Duration::ZERO,
+                rcon_port_override: Some(rcon.local_addr().unwrap().port()),
+                game_log: None,
+            };
+            let (store, lock) = Store::open(&dir, "test").unwrap();
+            let db = rusqlite::Connection::open(dir.join("operations.sqlite3")).unwrap();
+            db.execute_batch(&format!("CREATE TRIGGER reject_write {timing} UPDATE ON operations
+                WHEN NEW.state IN ('{failed_state}', 'unknown') BEGIN SELECT RAISE(FAIL, 'unavailable'); END;")).unwrap();
+            let (tx, _rx) = watch::channel(Snapshot::starting(settings.server_id.clone()));
+            let queue = store.clone();
+            let worker = tokio::spawn(async move { run_actions(&settings, &tx, &queue).await });
+            let submit = || {
+                store.submit(
+                    "test".into(),
+                    crate::operations::Actor::Remote("actor".into()),
+                    "key".into(),
+                    Action::LoadWorld {
+                        name: "next".into(),
+                    },
+                    true,
+                )
+            };
+            let id = submit().await.unwrap().operation.operation_id;
+            let (socket, _) = time::timeout(Duration::from_secs(2), rcon.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            for (request, reply) in [
+                ("test", ""),
+                (
+                    "DSServerStatistics",
+                    r#"{"build":"test","serverName":"test"}"#,
+                ),
+                (
+                    "DSListGames",
+                    r#"{"activeSaveName":"current","gameList":[{"name":"next","date":"test"}]}"#,
+                ),
+                ("DSLoadGame \"next\"", r#"{"status":false}"#),
+            ] {
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim_end(), request);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            time::sleep(Duration::from_millis(150)).await;
+            assert!(!submit().await.unwrap().created);
+            db.execute_batch("DROP TRIGGER reject_write").unwrap();
+            let result = time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let op = store
+                        .get_remote("test".into(), id.clone(), "actor".into())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if matches!(op.state.as_str(), "unknown" | "failed") {
+                        break op;
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result.state,
+                if failed_state == "sent" {
+                    "unknown"
+                } else {
+                    "failed"
+                }
+            );
+            assert_eq!(submit().await.unwrap().operation, result);
+            assert!(
+                time::timeout(Duration::from_millis(100), rcon.accept())
+                    .await
+                    .is_err()
+            );
+            worker.abort();
+            let _ = worker.await;
+            drop((store, lock, db));
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 

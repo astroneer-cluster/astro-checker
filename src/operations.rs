@@ -326,7 +326,10 @@ impl Store {
         operation.reason = reason.map(str::to_owned);
         operation.updated_at = timestamp();
         self.db(move |conn| {
-            let changed = conn.execute(
+            // Even an error raised after the UPDATE must roll back the transition.
+            // A retry may also follow a commit whose acknowledgement was lost.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
                 "UPDATE operations SET state = ?1, reason = ?2, updated_at = ?3
                  WHERE id = ?4 AND state = ?5",
                 params![
@@ -338,8 +341,17 @@ impl Store {
                 ],
             )?;
             if changed != 1 {
+                let recorded = tx.query_row(
+                    READ_OPERATION,
+                    [&operation.operation_id],
+                    operation_from_row,
+                )?;
+                if recorded.state == operation.state && recorded.reason == operation.reason {
+                    return Ok(recorded);
+                }
                 return Err(StoreError::Database);
             }
+            tx.commit()?;
             Ok(operation)
         })
         .await

@@ -54,6 +54,8 @@ stateDiagram-v2
 
 The checker never repeats a command whose result is unclear. `DSSaveGame` returns before the save is complete, so `sent` confirms only the transmission. When the save list cannot distinguish the command from an automatic save, the result is `unknown`. A slow event stream may receive only the latest value. Read the operation again after a reconnect.
 
+If SQLite cannot persist an operation result, keep the worker on that operation and retry only the state write with a delay. Health checks continue independently. Report the storage failure to the operator without logging request content. Once the store recovers, publish the recorded terminal result, using `unknown` when delivery or execution is uncertain. Do not send the command again. On restart use the existing recovery rules for unfinished operations.
+
 ## Gameplay performance history
 
 The Unix and management status responses include `fps_history` and `last_saved_at`. Checker v0.1.0 omits both, so consumers must accept either form. The router health listener does not include them. Reuse the periodic probe's FPS and online player count without additional RCON traffic. Include only occupied samples with finite nonnegative FPS, skipping missing values. Retain at most 3600 samples in memory for the last 3600 seconds, measured by a monotonic clock. Expose `window_seconds`, `sample_count`, `min_fps`, `average_fps` and up to 12 `recent` samples in observation order, each with a UTC RFC 3339 `timestamp`, `fps` and `online_players`. An empty window has zero samples, null aggregates and an empty list. Restarting the checker clears history.
