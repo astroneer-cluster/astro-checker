@@ -473,7 +473,12 @@ mod tests {
 
     #[tokio::test]
     async fn uncertain_delivery_is_recorded_once_after_storage_recovers() {
-        for failed_state in ["sent", "failed"] {
+        for (timing, failed_state) in [
+            ("BEFORE", "sent"),
+            ("BEFORE", "failed"),
+            ("AFTER", "sent"),
+            ("AFTER", "failed"),
+        ] {
             let dir = std::env::temp_dir().join(format!("checker-rcon-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("Engine.ini"), "[URL]\nPort=8777\n").unwrap();
@@ -495,7 +500,7 @@ mod tests {
             };
             let (store, lock) = Store::open(&dir, "test").unwrap();
             let db = rusqlite::Connection::open(dir.join("operations.sqlite3")).unwrap();
-            db.execute_batch(&format!("CREATE TRIGGER reject_write BEFORE UPDATE ON operations
+            db.execute_batch(&format!("CREATE TRIGGER reject_write {timing} UPDATE ON operations
                 WHEN NEW.state IN ('{failed_state}', 'unknown') BEGIN SELECT RAISE(FAIL, 'unavailable'); END;")).unwrap();
             let (tx, _rx) = watch::channel(Snapshot::starting(settings.server_id.clone()));
             let queue = store.clone();
