@@ -62,7 +62,7 @@ type ApiError = (StatusCode, Json<Value>);
 pub fn router(rx: watch::Receiver<Snapshot>, store: Store, owner_uid: u32) -> Router {
     Router::new()
         .route("/readyz", get(ready))
-        .route("/status", get(status))
+        .route("/status", get(unix_status))
         .route("/players", get(players))
         .route("/saves", get(saves))
         .route("/rcon/statistics", get(statistics))
@@ -143,6 +143,13 @@ async fn ready(State(app): State<App>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+async fn unix_status(State(app): State<App>) -> Json<Value> {
+    let snapshot = app.rx.borrow();
+    let mut status = json!(snapshot.status);
+    status["local"] = json!(snapshot.timed_local());
+    Json(status)
 }
 
 async fn status(State(app): State<App>) -> Json<Status> {
