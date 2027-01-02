@@ -7,13 +7,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::{
     internal_https,
-    monitor::{Local, Snapshot},
+    monitor::{Snapshot, TimedLocal},
 };
 
 #[derive(Clone)]
@@ -49,16 +48,8 @@ pub async fn bind(rx: watch::Receiver<Snapshot>) -> io::Result<Option<internal_h
 struct HealthStatus<'a> {
     server_id: &'a str,
     pod_uid: &'a str,
-    local: HealthLocal<'a>,
+    local: TimedLocal<'a>,
     world: Option<HealthWorld<'a>>,
-}
-
-#[derive(Serialize)]
-struct HealthLocal<'a> {
-    #[serde(flatten)]
-    local: &'a Local,
-    probe_started_at: Option<DateTime<Utc>>,
-    sample_age_ms: Option<u128>,
 }
 
 #[derive(Serialize)]
@@ -75,13 +66,7 @@ async fn handle(State(state): State<Health>, method: Method) -> Response {
     let status = HealthStatus {
         server_id: &snapshot.status.server_id,
         pod_uid: &state.pod_uid,
-        local: HealthLocal {
-            local: &snapshot.status.local,
-            probe_started_at: snapshot.probe_start.map(|start| start.utc),
-            sample_age_ms: snapshot
-                .probe_start
-                .map(|start| start.monotonic.elapsed().as_millis()),
-        },
+        local: snapshot.timed_local(),
         world: snapshot.status.world.as_ref().map(|world| HealthWorld {
             name: world.name.as_deref(),
         }),

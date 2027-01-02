@@ -332,8 +332,47 @@ async fn https_serves_only_status_to_the_router_ca_and_preserves_unix_status() {
     assert_eq!(unix["fps_history"]["recent"], serde_json::json!([]));
     assert!(unix["last_saved_at"].is_null());
     assert!(unix.get("pod_uid").is_none());
-    assert!(unix["local"].get("probe_started_at").is_none());
-    assert!(unix["local"].get("sample_age_ms").is_none());
+    assert_eq!(
+        unix["local"]["probe_started_at"],
+        first["local"]["probe_started_at"]
+    );
+    assert_eq!(unix["local"]["checked_at"], first["local"]["checked_at"]);
+    let age = unix["local"]["sample_age_ms"].as_u64().unwrap();
+    assert!(age >= second["local"]["sample_age_ms"].as_u64().unwrap());
+
+    sleep(Duration::from_millis(20)).await;
+    let mut socket = UnixStream::connect(checker.dir.join("checker.sock"))
+        .await
+        .unwrap();
+    let next = status_body(&request(&mut socket, "GET", "/status").await.unwrap());
+    assert_eq!(
+        next["local"]["probe_started_at"],
+        unix["local"]["probe_started_at"]
+    );
+    assert_eq!(next["local"]["checked_at"], unix["local"]["checked_at"]);
+    assert!(next["local"]["sample_age_ms"].as_u64().unwrap() > age);
+
+    let mut events = UnixStream::connect(checker.dir.join("checker.sock"))
+        .await
+        .unwrap();
+    events
+        .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(events).lines();
+    let snapshot = timeout(Duration::from_secs(2), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            if let Some(data) = line.strip_prefix("data: ") {
+                break serde_json::from_str::<Value>(data).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot["local"]["checked_at"], unix["local"]["checked_at"]);
+    assert!(snapshot["local"].get("probe_started_at").is_none());
+    assert!(snapshot["local"].get("sample_age_ms").is_none());
 }
 
 fn management_settings(address: &str) -> [(&str, &str); 4] {
@@ -405,8 +444,11 @@ async fn management_checks_certificate_delegation_permissions_and_server_scope()
     })
     .await
     .unwrap();
-    assert_eq!(status_body(&ready)["server_id"], "test-server");
-    assert_eq!(status_body(&ready)["fps_history"]["window_seconds"], 3600);
+    let status = status_body(&ready);
+    assert_eq!(status["server_id"], "test-server");
+    assert_eq!(status["fps_history"]["window_seconds"], 3600);
+    assert!(status["local"].get("probe_started_at").is_none());
+    assert!(status["local"].get("sample_age_ms").is_none());
 
     for identity in [None, Some((&certs.router, &certs.router_key))] {
         let client = certs.connector(identity);

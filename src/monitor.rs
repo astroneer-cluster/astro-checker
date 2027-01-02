@@ -37,6 +37,14 @@ pub struct Local {
     pub reason: Option<&'static str>,
 }
 
+#[derive(Serialize)]
+pub struct TimedLocal<'a> {
+    #[serde(flatten)]
+    local: &'a Local,
+    probe_started_at: Option<DateTime<Utc>>,
+    sample_age_ms: Option<u128>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct External {
     state: &'static str,
@@ -74,7 +82,7 @@ pub struct Status {
 #[derive(Clone)]
 pub struct Snapshot {
     pub status: Status,
-    pub probe_start: Option<ProbeStart>,
+    probe_start: Option<ProbeStart>,
     pub statistics: Option<Statistics>,
     pub known_players: Option<Vec<KnownPlayer>>,
     pub players: Option<Vec<Player>>,
@@ -83,12 +91,22 @@ pub struct Snapshot {
 }
 
 #[derive(Clone, Copy)]
-pub struct ProbeStart {
-    pub utc: DateTime<Utc>,
-    pub monotonic: Instant,
+struct ProbeStart {
+    utc: DateTime<Utc>,
+    monotonic: Instant,
 }
 
 impl Snapshot {
+    pub fn timed_local(&self) -> TimedLocal<'_> {
+        TimedLocal {
+            local: &self.status.local,
+            probe_started_at: self.probe_start.map(|start| start.utc),
+            sample_age_ms: self
+                .probe_start
+                .map(|start| start.monotonic.elapsed().as_millis()),
+        }
+    }
+
     pub fn starting(server_id: String) -> Self {
         Self {
             status: Status {
@@ -361,6 +379,15 @@ mod tests {
         task::JoinSet,
     };
 
+    #[test]
+    fn timing_is_explicitly_null_until_the_first_completed_probe() {
+        let snapshot = Snapshot::starting("test-server".into());
+        let local = serde_json::to_value(snapshot.timed_local()).unwrap();
+        for key in ["probe_started_at", "checked_at", "sample_age_ms"] {
+            assert_eq!(local.get(key), Some(&serde_json::Value::Null));
+        }
+    }
+
     #[tokio::test]
     async fn publishes_a_new_sample_while_a_command_waits_for_its_reply() {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -439,6 +466,10 @@ mod tests {
         .unwrap()
         .unwrap();
         let status = serde_json::to_value(&rx.borrow().status).unwrap();
+        let local = serde_json::to_value(rx.borrow().timed_local()).unwrap();
+        assert_eq!(local["state"], "ready");
+        assert!(local["probe_started_at"].is_string());
+        assert!(local["sample_age_ms"].is_u64());
         assert_eq!(status["fps_history"]["sample_count"], 1);
         assert_eq!(status["fps_history"]["min_fps"], 29.5);
         assert_eq!(status["fps_history"]["recent"][0]["online_players"], 1);
