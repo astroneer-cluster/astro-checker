@@ -28,6 +28,12 @@ See the [Unix socket OpenAPI reference](openapi.yaml) for request and response s
 
 The checker reports `starting` until the INI files exist and the game answers, for at most the startup grace time. After that, three consecutive failures change `ready` to `degraded`.
 
+### Unix status timing
+
+Unix `GET /status` reports `local.probe_started_at` and `local.sample_age_ms` alongside `local.checked_at`. The start and completion times use UTC RFC 3339. Capture the start before reading game settings and the completion after the probe. At response time, measure whole milliseconds since the start with a monotonic clock. All three values describe the same completed probe, including failures. Before the first completion, return null for all three. Older checkers omit the start and age fields. Management HTTPS and SSE retain their existing status shape.
+
+For [Compose readiness](https://github.com/astroneer-cluster/astro-router/issues/9), the router checks the game and checker instances before and after the request. It requires the current game to have started strictly before the probe, the probe to have started at or before completion, and the age to be at most 30000 ms. Missing or invalid timing leaves readiness unconfirmed. The router also checks the registered server ID, ready state, UDP binding, RCON response and a nonblank world name.
+
 ### Operations
 
 Each server accepts up to 16 queued operations. An operation that waits longer than 60 seconds ends as `cancelled` with the reason `queue_deadline_expired`. One task runs the status queries and the commands in order.
@@ -62,7 +68,7 @@ The listener serves only `GET /status`, with `Cache-Control: no-store`. The init
 
 Run periodic health sampling independently of the serialized RCON action worker. A slow action must not prevent new samples from being published. The router requires a matching server ID and Pod UID, a probe started strictly after the current game container started, a sample age at most 30 seconds, `local.state=ready`, positive UDP and RCON results, and a nonblank world name.
 
-Compose continues to use the Unix socket. The socket retains its response shapes and peer UID for administrative operations.
+Compose uses the [Unix status timing](#unix-status-timing) contract and the socket peer UID for administrative operations.
 
 See the [K3s health OpenAPI reference](openapi-k3s-health.yaml) for the HTTPS response schema.
 

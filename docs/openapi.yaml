@@ -39,7 +39,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Status'
+                $ref: '#/components/schemas/UnixStatus'
   /players:
     get:
       operationId: getOnlinePlayers
@@ -344,6 +344,23 @@ components:
             $ref: '#/components/schemas/Error'
           example: {code: operation_store_unavailable}
   schemas:
+    UnixStatus:
+      allOf:
+        - $ref: '#/components/schemas/Status'
+        - type: object
+          properties:
+            local:
+              type: object
+              description: Both timing fields are null before the first completed probe. Older checkers omit them.
+              properties:
+                probe_started_at:
+                  type: [string, 'null']
+                  format: date-time
+                  description: UTC time before the probe read game settings.
+                sample_age_ms:
+                  type: [integer, 'null']
+                  minimum: 0
+                  description: Whole monotonic milliseconds from that start to the response.
     Status:
       type: object
       required: [server_id, local, external, server_name, build, average_fps, access, world]
@@ -390,7 +407,10 @@ components:
       required: [state, checked_at, udp_bound, rcon_responded, reason]
       properties:
         state: {type: string, enum: [starting, ready, degraded]}
-        checked_at: {type: [string, 'null'], format: date-time}
+        checked_at:
+          type: [string, 'null']
+          format: date-time
+          description: UTC completion time of the last probe, or null before the first completion.
         udp_bound: {type: boolean}
         rcon_responded: {type: boolean}
         reason: {type: [string, 'null']}
